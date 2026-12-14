@@ -25,7 +25,10 @@ import org.springframework.web.bind.annotation.RestController;
 import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayDeque;
 import java.util.Collections;
+import java.util.Deque;
 import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
@@ -45,6 +48,9 @@ import java.util.function.IntPredicate;
  *   <li>{@code locals} 使用确定性顺序（按变量名排序）并做 ≤200 字符单值截断，保证前端步骤 Diff 稳定；</li>
  *   <li>死循环 / 非法操作等安全熔断时推送带清晰中文教学提示的 {@code TIMEOUT} / {@code ERROR} 事件。</li>
  * </ul>
+ *
+ * <p>熔断判定只看屏蔽掉字符串字面量与注释后的代码，因此 {@code print("while True")}
+ * 这类正常教学代码不会被误判为死循环。</p>
  */
 @RestController
 @RequestMapping("/api/code-sessions")
@@ -53,7 +59,12 @@ public class MockCodeSandboxController {
 
     private static final int MAX_SESSIONS = 10;
     private static final int MAX_LOCAL_VALUE_LEN = 200;
-    private static final int MAX_STDOUT_LEN = 16 * 1024;
+    /** 单次输出上限 16KB，按 UTF-8 字节数计算（任务书第 61 行）。 */
+    private static final int MAX_STDOUT_BYTES = 16 * 1024;
+    /** 单会话可模拟的最大源码行数，避免超长代码把逐行快照放大成内存问题。 */
+    private static final int MAX_SOURCE_LINES = 5000;
+    /** 单会话保留的事件快照上限，避免反复调试时无限增长。 */
+    private static final int MAX_EVENT_HISTORY = 200;
     private static final List<String> CAPABILITIES = List.of("BREAKPOINT", "STEP_OVER", "INSPECT_LOCALS", "TIMEOUT_GUARD", "MOCK_RUNTIME");
     private static final List<String> BLACKLIST = List.of("import os", "subprocess", "socket", "__import__", "eval(");
     private static final String TIMEOUT_MESSAGE =
@@ -91,8 +102,10 @@ public class MockCodeSandboxController {
             throw new BusinessException(ErrorCode.BAD_REQUEST, "请提供 (versionId + codeBlockId) 或 customCode");
         }
 
+        // 安全预检同样只看屏蔽字面量后的代码，避免 print("import os") 被误拦
+        String codeOnly = codeOnly(sourceCode);
         for (String forbidden : BLACKLIST) {
-            if (sourceCode.contains(forbidden)) {
+            if (codeOnly.contains(forbidden)) {
                 throw new BusinessException(ErrorCode.SANDBOX_SECURITY_BLOCKED, "检测到高危关键字: " + forbidden);
             }
         }
@@ -172,11 +185,11 @@ public class MockCodeSandboxController {
     }
 
     /**
-     * 供单元测试读取某会话已推送过的事件快照（不改动对外 REST 契约）。
+     * 供单元测试读取某会话最近推送过的事件快照（不改动对外 REST 契约）。
      */
     List<DebugEventDTO> eventHistory(String sessionId) {
         MockDebugSession session = sessions.get(sessionId);
-        return session == null ? List.of() : List.copyOf(session.history);
+        return session == null ? List.of() : session.historySnapshot();
     }
 
     private MockDebugSession requireSession(String sessionId) {
@@ -185,6 +198,18 @@ public class MockCodeSandboxController {
             throw new BusinessException(ErrorCode.CODE_SESSION_NOT_FOUND, "调试会话不存在: " + sessionId);
         }
         return s;
+    }
+
+    /** 屏蔽注释与字符串字面量后的代码，用于关键字类判定。 */
+    private static String codeOnly(String source) {
+        if (source == null) {
+            return "";
+        }
+        StringBuilder sb = new StringBuilder(source.length());
+        for (String line : source.replace("\r\n", "\n").split("\\R", -1)) {
+            sb.append(MockDebugTrace.stripLiterals(line)).append('\n');
+        }
+        return sb.toString();
     }
 
     private static Map<String, String> stableLocals(Map<String, String> locals) {
@@ -204,14 +229,30 @@ public class MockCodeSandboxController {
         return value.length() <= MAX_LOCAL_VALUE_LEN ? value : value.substring(0, MAX_LOCAL_VALUE_LEN);
     }
 
+    /** 按 UTF-8 字节截断 stdout，且不切断多字节字符。 */
     private static String capStdout(String stdoutDelta) {
         if (stdoutDelta == null) {
             return null;
         }
-        return stdoutDelta.length() <= MAX_STDOUT_LEN ? stdoutDelta : stdoutDelta.substring(0, MAX_STDOUT_LEN);
+        if (stdoutDelta.getBytes(StandardCharsets.UTF_8).length <= MAX_STDOUT_BYTES) {
+            return stdoutDelta;
+        }
+        int bytes = 0;
+        int index = 0;
+        while (index < stdoutDelta.length()) {
+            int codePoint = stdoutDelta.codePointAt(index);
+            int charCount = Character.charCount(codePoint);
+            int byteLen = new String(Character.toChars(codePoint)).getBytes(StandardCharsets.UTF_8).length;
+            if (bytes + byteLen > MAX_STDOUT_BYTES) {
+                break;
+            }
+            bytes += byteLen;
+            index += charCount;
+        }
+        return stdoutDelta.substring(0, index);
     }
 
-    /** 归一化：locals 确定性排序 + 单值 ≤200 截断 + stdout ≤16KB 截断，保证事件序列化稳定。 */
+    /** 归一化：locals 确定性排序 + 单值 ≤200 截断 + stdout ≤16KB(UTF-8) 截断，保证事件序列化稳定。 */
     private static DebugEventDTO normalize(DebugEventDTO event) {
         return new DebugEventDTO(
                 event.sessionId(),
@@ -223,19 +264,13 @@ public class MockCodeSandboxController {
         );
     }
 
-    private static boolean looksLikeInfiniteLoop(String source) {
-        if (source == null) {
-            return false;
-        }
-        String lower = source.toLowerCase();
+    private static boolean looksLikeInfiniteLoop(String codeOnlySource) {
+        String lower = codeOnlySource.toLowerCase();
         return lower.contains("while true") || lower.contains("while 1") || lower.contains("iter(int, 1)");
     }
 
-    private static boolean looksLikeRuntimeError(String source) {
-        if (source == null) {
-            return false;
-        }
-        String lower = source.toLowerCase();
+    private static boolean looksLikeRuntimeError(String codeOnlySource) {
+        String lower = codeOnlySource.toLowerCase();
         return lower.contains("raise ") || lower.contains("1/0") || lower.contains("zerodivisionerror")
                 || lower.contains("open(");
     }
@@ -249,7 +284,7 @@ public class MockCodeSandboxController {
         final MockDebugTrace trace;
         final TreeSet<Integer> breakpoints = new TreeSet<>();
         final CopyOnWriteArrayList<SseEmitter> emitters = new CopyOnWriteArrayList<>();
-        final CopyOnWriteArrayList<DebugEventDTO> history = new CopyOnWriteArrayList<>();
+        private final Deque<DebugEventDTO> history = new ArrayDeque<>();
         final boolean timeoutDemo;
         final boolean errorDemo;
         volatile String status = "READY";
@@ -261,13 +296,23 @@ public class MockCodeSandboxController {
             this.codeBlockId = codeBlockId;
             this.language = language;
             this.sourceCode = sourceCode;
+            String codeOnly = codeOnly(sourceCode);
+            int lineCount = sourceCode == null ? 0 : sourceCode.split("\\R", -1).length;
+            if (lineCount > MAX_SOURCE_LINES) {
+                throw new BusinessException(ErrorCode.BAD_REQUEST,
+                        "代码行数超过模拟上限 " + MAX_SOURCE_LINES + " 行，请拆分后再调试");
+            }
             this.trace = MockDebugTrace.forSource(language, sourceCode);
-            this.timeoutDemo = looksLikeInfiniteLoop(sourceCode);
-            this.errorDemo = !this.timeoutDemo && looksLikeRuntimeError(sourceCode);
+            this.timeoutDemo = looksLikeInfiniteLoop(codeOnly);
+            this.errorDemo = !this.timeoutDemo && looksLikeRuntimeError(codeOnly);
         }
 
         CodeSessionDTO toDto() {
             return new CodeSessionDTO(sessionId, versionId, codeBlockId, language, sourceCode, CAPABILITIES, status);
+        }
+
+        synchronized List<DebugEventDTO> historySnapshot() {
+            return List.copyOf(history);
         }
 
         void advance(IntPredicate shouldPause) {
@@ -305,7 +350,12 @@ public class MockCodeSandboxController {
 
         void pushEvent(DebugEventDTO event) {
             DebugEventDTO normalized = normalize(event);
-            history.add(normalized);
+            synchronized (history) {
+                history.addLast(normalized);
+                while (history.size() > MAX_EVENT_HISTORY) {
+                    history.removeFirst();
+                }
+            }
             for (SseEmitter emitter : List.copyOf(emitters)) {
                 try {
                     emitter.send(SseEmitter.event().name("debug_event").data(normalized));

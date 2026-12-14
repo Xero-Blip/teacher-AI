@@ -224,6 +224,86 @@ class CodeSandboxControllerTest {
         assertThat(done.locals().get("big")).hasSize(200);
     }
 
+    @Test
+    @DisplayName("评审①：字符串字面量里的 while True / 1/0 不得触发熔断")
+    void literalsDoNotTriggerBreakdown() {
+        MockCodeSandboxController controller = controllerWith();
+
+        String loopText = newSession(controller,
+                new CreateCodeSessionRequest(null, null, "print(\"while True\")\n", "python"));
+        List<DebugEventDTO> loopEvents = stepToEnd(controller, loopText);
+        assertThat(loopEvents).noneMatch(e -> e.eventType() == DebugEventType.TIMEOUT);
+        assertThat(loopEvents.get(loopEvents.size() - 1).eventType()).isEqualTo(DebugEventType.COMPLETED);
+        assertThat(loopEvents.get(loopEvents.size() - 1).stdoutDelta()).contains("while True");
+
+        String divText = newSession(controller,
+                new CreateCodeSessionRequest(null, null, "print(\"1/0\")\n", "python"));
+        List<DebugEventDTO> divEvents = stepToEnd(controller, divText);
+        assertThat(divEvents).noneMatch(e -> e.eventType() == DebugEventType.ERROR);
+        assertThat(divEvents.get(divEvents.size() - 1).eventType()).isEqualTo(DebugEventType.COMPLETED);
+        assertThat(divEvents.get(divEvents.size() - 1).stdoutDelta()).contains("1/0");
+
+        // 注释里的关键字同样不应触发
+        String comment = newSession(controller,
+                new CreateCodeSessionRequest(null, null, "# while True: pass\nprint(\"ok\")\n", "python"));
+        assertThat(stepToEnd(controller, comment))
+                .noneMatch(e -> e.eventType() == DebugEventType.TIMEOUT);
+    }
+
+    @Test
+    @DisplayName("评审②：单变量对照需解析变量引用，x=1→2 输出应随之为 1→2")
+    void variantResolvesVariableReference() {
+        MockCodeSandboxController controller = controllerWith();
+        String template = "x = %s\ny = x\nprint(y)\n";
+
+        List<DebugEventDTO> first = stepToEnd(controller, newSession(controller,
+                new CreateCodeSessionRequest(null, null, template.formatted("1"), "python")));
+        List<DebugEventDTO> second = stepToEnd(controller, newSession(controller,
+                new CreateCodeSessionRequest(null, null, template.formatted("2"), "python")));
+
+        assertThat(first.get(first.size() - 1).stdoutDelta()).contains("1");
+        assertThat(second.get(second.size() - 1).stdoutDelta()).contains("2");
+        assertThat(first.get(first.size() - 1).stdoutDelta()).isNotEqualTo(second.get(second.size() - 1).stdoutDelta());
+        // y 应当是 x 的值，而不是字符串 "x"
+        assertThat(second.get(second.size() - 1).locals()).containsEntry("y", "2");
+    }
+
+    @Test
+    @DisplayName("评审③：stdout 按 UTF-8 字节截断，6000 个汉字不超过 16KB")
+    void stdoutCappedByUtf8Bytes() {
+        MockCodeSandboxController controller = controllerWith();
+        String sid = newSession(controller,
+                new CreateCodeSessionRequest(null, null, "print(\"" + "汉".repeat(6000) + "\")\n", "python"));
+        List<DebugEventDTO> events = stepToEnd(controller, sid);
+        DebugEventDTO done = events.get(events.size() - 1);
+        int bytes = done.stdoutDelta().getBytes(java.nio.charset.StandardCharsets.UTF_8).length;
+        assertThat(bytes).isLessThanOrEqualTo(16 * 1024);
+        // 截断不应把多字节字符劈开
+        assertThat(done.stdoutDelta()).doesNotContain("\uFFFD");
+    }
+
+    @Test
+    @DisplayName("补充：事件历史有上限，不会无限增长")
+    void eventHistoryIsBounded() {
+        MockCodeSandboxController controller = controllerWith();
+        String sid = newSession(controller,
+                new CreateCodeSessionRequest(null, null, "x = 0\n".repeat(300), "python"));
+        stepToEnd(controller, sid);
+        assertThat(controller.eventHistory(sid).size()).isLessThanOrEqualTo(200);
+    }
+
+    @Test
+    @DisplayName("补充：超过模拟行数上限的代码给出明确中文提示")
+    void tooLongSourceRejected() {
+        MockCodeSandboxController controller = controllerWith();
+        String huge = "x = 1\n".repeat(5001);
+        assertThatThrownBy(() -> controller.createSession(
+                new CreateCodeSessionRequest(null, null, huge, "python")))
+                .isInstanceOf(BusinessException.class)
+                .hasMessageContaining("超过模拟上限");
+    }
+
+
     private static DebugEventDTO lastEvent(MockCodeSandboxController controller, String sessionId) {
         List<DebugEventDTO> events = controller.eventHistory(sessionId);
         assertThat(events).isNotEmpty();

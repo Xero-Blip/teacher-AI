@@ -14,14 +14,26 @@ import java.util.regex.Pattern;
  * <p>内置两条教学轨迹（单链表逐结点累加 / 数组求和），并对其余任意 customCode
  * 提供逐行的通用模拟：按赋值语句推演局部变量、按 print 语句生成标准输出，
  * 仅用于零依赖的课堂演示，不执行任何真实代码。</p>
+ *
+ * <p>通用模拟具备最小的词法屏蔽与表达式求值能力：</p>
+ * <ul>
+ *   <li>注释与字符串字面量在扫描前被屏蔽，字面量里的 {@code while True} / {@code 1/0}
+ *       不会被误判为死循环或运行错误；</li>
+ *   <li>赋值与 print 的右侧表达式支持变量引用、整数/浮点/字符串字面量、
+ *       容器字面量与 {@code + - * / %} 四则运算，单变量对照可看到真实数值差异。</li>
+ * </ul>
  */
 record MockDebugTrace(List<Frame> frames, Map<String, String> finalLocals, String finalOutput) {
 
     private static final int MAX_VALUE_LEN = 200;
-    /** 简单赋值：name = expr（排除 == 比较）。 */
-    private static final Pattern ASSIGN = Pattern.compile("^([A-Za-z_]\\w*)\\s*=\\s*(?!=)(.+)$");
+    /** 简单赋值：name = expr（排除 ==、+= 等复合运算符）。 */
+    private static final Pattern ASSIGN = Pattern.compile("^([A-Za-z_]\\w*)\\s*=(?!=)(.+)$");
     /** 简单 print：print(expr)。 */
     private static final Pattern PRINT = Pattern.compile("^print\\((.+)\\)$");
+    /** 仅由标识符构成的表达式，用于判定是否为纯变量引用。 */
+    private static final Pattern IDENTIFIER = Pattern.compile("^[A-Za-z_]\\w*$");
+    /** 无法静态求值时的兜底描述。 */
+    private static final String UNRESOLVED = "<未求值表达式>";
 
     private static final String LINKED_LIST = """
             class Node:
@@ -76,46 +88,227 @@ record MockDebugTrace(List<Frame> frames, Map<String, String> finalLocals, Strin
      * 局部变量与标准输出增量，保证没有 codeBlockId 时代码仍可单步演示。
      */
     private static MockDebugTrace generic(String source) {
-        List<String> lines = source == null
+        List<String> rawLines = source == null
                 ? List.of()
                 : Arrays.asList(source.replace("\r\n", "\n").split("\\R", -1));
         List<Frame> frames = new ArrayList<>();
         Map<String, String> vars = new LinkedHashMap<>();
         StringBuilder pending = new StringBuilder();
-        for (int index = 0; index < lines.size(); index++) {
-            String raw = lines.get(index);
-            if (raw.isBlank()) {
+        for (int index = 0; index < rawLines.size(); index++) {
+            String raw = rawLines.get(index);
+            // 结构判定用屏蔽字面量的副本；取值与输出回到原文（两者长度与下标严格对齐）
+            String masked = stripLiterals(raw);
+            if (masked.isBlank()) {
                 continue;
             }
             // 暂停点快照：当前行执行前的可见局部变量与已产生的输出
             frames.add(new Frame(index + 1, new LinkedHashMap<>(vars), pending.toString()));
             pending.setLength(0);
-            String trimmed = raw.strip();
-            Matcher assign = ASSIGN.matcher(trimmed);
+
+            int lead = masked.length() - masked.stripLeading().length();
+            String trimmedMasked = masked.strip();
+            Matcher assign = ASSIGN.matcher(trimmedMasked);
             if (assign.matches()) {
-                vars.put(assign.group(1), truncate(assign.group(2).strip()));
+                String name = assign.group(1);
+                String value = raw.substring(lead + assign.start(2), lead + assign.end(2));
+                vars.put(name, truncate(evaluate(value, vars)));
             }
-            Matcher print = PRINT.matcher(trimmed);
+            Matcher print = PRINT.matcher(trimmedMasked);
             if (print.matches()) {
-                pending.append(render(print.group(1).strip(), vars)).append('\n');
+                String args = raw.substring(lead + print.start(1), lead + print.end(1));
+                pending.append(renderPrint(args, vars)).append('\n');
             }
         }
         Map<String, String> finals = new LinkedHashMap<>(vars);
         return new MockDebugTrace(frames, finals, pending.toString());
     }
 
-    private static String render(String expr, Map<String, String> vars) {
-        String e = expr.strip();
+    /**
+     * 屏蔽注释与字符串字面量，保留长度与引号，避免字面量内容参与关键字判定或求值。
+     * 例：{@code print("while True")} → {@code print("##########")}。
+     */
+    static String stripLiterals(String line) {
+        if (line == null || line.isEmpty()) {
+            return "";
+        }
+        StringBuilder out = new StringBuilder(line.length());
+        char quote = 0;
+        for (int i = 0; i < line.length(); i++) {
+            char c = line.charAt(i);
+            if (quote != 0) {
+                if (c == '\\' && i + 1 < line.length()) {
+                    out.append(' ').append(' ');
+                    i++;
+                } else if (c == quote) {
+                    out.append(quote);
+                    quote = 0;
+                } else {
+                    out.append('#');
+                }
+            } else if (c == '#') {
+                while (out.length() < line.length()) {
+                    out.append(' ');
+                }
+                break;
+            } else if (c == '"' || c == '\'') {
+                quote = c;
+                out.append(c);
+            } else {
+                out.append(c);
+            }
+        }
+        return out.toString();
+    }
+
+    /** print 参数求值：逗号分隔多参数以空格连接，f-string 花括号内做变量替换。 */
+    private static String renderPrint(String args, Map<String, String> vars) {
+        String raw = args.strip();
+        if (raw.isEmpty()) {
+            return "";
+        }
+        // f"..." / f'...'：字面量部分原样输出，{} 内求值
+        if (raw.length() >= 3 && (raw.charAt(0) == 'f' || raw.charAt(0) == 'F')
+                && (raw.charAt(1) == '"' || raw.charAt(1) == '\'')) {
+            String body = raw.substring(2);
+            if (!body.isEmpty() && (body.charAt(body.length() - 1) == '"' || body.charAt(body.length() - 1) == '\'')) {
+                body = body.substring(0, body.length() - 1);
+            }
+            return interpolate(body, vars);
+        }
+        List<String> parts = splitTopLevel(raw, ',');
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < parts.size(); i++) {
+            if (i > 0) {
+                sb.append(' ');
+            }
+            sb.append(evaluate(parts.get(i), vars));
+        }
+        return sb.toString();
+    }
+
+    private static String interpolate(String template, Map<String, String> vars) {
+        StringBuilder sb = new StringBuilder();
+        int i = 0;
+        while (i < template.length()) {
+            char c = template.charAt(i);
+            if (c == '{' && i + 1 < template.length() && template.charAt(i + 1) != '{') {
+                int end = template.indexOf('}', i);
+                if (end < 0) {
+                    sb.append(template.substring(i));
+                    break;
+                }
+                sb.append(evaluate(template.substring(i + 1, end), vars));
+                i = end + 1;
+            } else if (c == '{' && i + 1 < template.length()) {
+                sb.append('{');
+                i += 2;
+            } else {
+                sb.append(c);
+                i++;
+            }
+        }
+        return sb.toString();
+    }
+
+    /**
+     * 最小表达式求值：字符串字面量、整数、浮点、变量引用、容器字面量，
+     * 以及由 {@code + - * / %} 与括号构成的四则运算。无法求值时返回原表达式文本。
+     */
+    static String evaluate(String expr, Map<String, String> vars) {
+        String e = expr == null ? "" : expr.strip();
+        if (e.isEmpty()) {
+            return "";
+        }
+        // 字符串字面量：去掉引号输出
         if (e.length() >= 2) {
-            char quote = e.charAt(0);
-            if ((quote == '"' || quote == '\'') && e.charAt(e.length() - 1) == quote) {
+            char q = e.charAt(0);
+            if ((q == '"' || q == '\'') && e.charAt(e.length() - 1) == q) {
                 return e.substring(1, e.length() - 1);
             }
         }
-        if (vars.containsKey(e)) {
-            return vars.get(e);
+        // 纯变量引用：取当前值
+        if (IDENTIFIER.matcher(e).matches()) {
+            return vars.containsKey(e) ? vars.get(e) : e;
+        }
+        // 容器字面量：原样展示（元素若为纯标识符则替换为其值）
+        if ((e.startsWith("[") && e.endsWith("]")) || (e.startsWith("(") && e.endsWith(")"))
+                || (e.startsWith("{") && e.endsWith("}"))) {
+            return resolveContainer(e, vars);
+        }
+        // 四则运算
+        Double numeric = evalArithmetic(e, vars);
+        if (numeric != null) {
+            return formatNumber(numeric);
         }
         return e;
+    }
+
+    private static String resolveContainer(String literal, Map<String, String> vars) {
+        String inner = literal.substring(1, literal.length() - 1).strip();
+        if (inner.isEmpty()) {
+            return literal;
+        }
+        List<String> parts = splitTopLevel(inner, ',');
+        StringBuilder sb = new StringBuilder(literal.substring(0, 1));
+        for (int i = 0; i < parts.size(); i++) {
+            if (i > 0) {
+                sb.append(", ");
+            }
+            String part = parts.get(i).strip();
+            if (IDENTIFIER.matcher(part).matches() && vars.containsKey(part)) {
+                sb.append(vars.get(part));
+            } else {
+                Double n = evalArithmetic(part, vars);
+                sb.append(n != null ? formatNumber(n) : part);
+            }
+        }
+        return sb.append(literal.charAt(literal.length() - 1)).toString();
+    }
+
+    /** 递归下降四则运算；含无法解析的记号时返回 null。 */
+    private static Double evalArithmetic(String expr, Map<String, String> vars) {
+        try {
+            Parser parser = new Parser(expr, vars);
+            double value = parser.parseExpression();
+            parser.skipSpaces();
+            return parser.atEnd() ? value : null;
+        } catch (RuntimeException ex) {
+            return null;
+        }
+    }
+
+    private static String formatNumber(double value) {
+        if (value == Math.rint(value) && !Double.isInfinite(value) && Math.abs(value) < 1e15) {
+            return Long.toString((long) value);
+        }
+        return Double.toString(value);
+    }
+
+    /** 按顶层分隔符切分（忽略括号与引号内部的分隔符）。 */
+    private static List<String> splitTopLevel(String text, char delimiter) {
+        List<String> parts = new ArrayList<>();
+        int depth = 0;
+        char quote = 0;
+        int start = 0;
+        for (int i = 0; i < text.length(); i++) {
+            char c = text.charAt(i);
+            if (quote != 0) {
+                if (c == quote) {
+                    quote = 0;
+                }
+            } else if (c == '"' || c == '\'') {
+                quote = c;
+            } else if (c == '(' || c == '[' || c == '{') {
+                depth++;
+            } else if (c == ')' || c == ']' || c == '}') {
+                depth--;
+            } else if (c == delimiter && depth == 0) {
+                parts.add(text.substring(start, i));
+                start = i + 1;
+            }
+        }
+        parts.add(text.substring(start));
+        return parts;
     }
 
     private static String truncate(String value) {
@@ -123,6 +316,118 @@ record MockDebugTrace(List<Frame> frames, Map<String, String> finalLocals, Strin
             return null;
         }
         return value.length() <= MAX_VALUE_LEN ? value : value.substring(0, MAX_VALUE_LEN);
+    }
+
+    /** 极简四则运算解析器：expr := term (('+'|'-') term)*；term := factor (('*'|'/'|'%') factor)*。 */
+    private static final class Parser {
+        private final String text;
+        private final Map<String, String> vars;
+        private int pos;
+
+        Parser(String text, Map<String, String> vars) {
+            this.text = text;
+            this.vars = vars;
+            this.pos = 0;
+        }
+
+        boolean atEnd() {
+            skipSpaces();
+            return pos >= text.length();
+        }
+
+        void skipSpaces() {
+            while (pos < text.length() && Character.isWhitespace(text.charAt(pos))) {
+                pos++;
+            }
+        }
+
+        double parseExpression() {
+            double value = parseTerm();
+            while (true) {
+                skipSpaces();
+                if (pos >= text.length()) {
+                    return value;
+                }
+                char op = text.charAt(pos);
+                if (op != '+' && op != '-') {
+                    return value;
+                }
+                pos++;
+                double rhs = parseTerm();
+                value = op == '+' ? value + rhs : value - rhs;
+            }
+        }
+
+        private double parseTerm() {
+            double value = parseFactor();
+            while (true) {
+                skipSpaces();
+                if (pos >= text.length()) {
+                    return value;
+                }
+                char op = text.charAt(pos);
+                if (op != '*' && op != '/' && op != '%') {
+                    return value;
+                }
+                pos++;
+                double rhs = parseFactor();
+                if ((op == '/' || op == '%') && rhs == 0) {
+                    throw new ArithmeticException("division by zero");
+                }
+                value = switch (op) {
+                    case '*' -> value * rhs;
+                    case '/' -> value / rhs;
+                    default -> value % rhs;
+                };
+            }
+        }
+
+        private double parseFactor() {
+            skipSpaces();
+            if (pos >= text.length()) {
+                throw new IllegalStateException("unexpected end");
+            }
+            char c = text.charAt(pos);
+            if (c == '-' || c == '+') {
+                pos++;
+                double v = parseFactor();
+                return c == '-' ? -v : v;
+            }
+            if (c == '(') {
+                pos++;
+                double v = parseExpression();
+                skipSpaces();
+                if (pos >= text.length() || text.charAt(pos) != ')') {
+                    throw new IllegalStateException("missing )");
+                }
+                pos++;
+                return v;
+            }
+            if (Character.isDigit(c) || c == '.') {
+                int start = pos;
+                while (pos < text.length() && (Character.isDigit(text.charAt(pos)) || text.charAt(pos) == '.')) {
+                    pos++;
+                }
+                return Double.parseDouble(text.substring(start, pos));
+            }
+            if (Character.isJavaIdentifierStart(c)) {
+                int start = pos;
+                while (pos < text.length() && Character.isJavaIdentifierPart(text.charAt(pos))) {
+                    pos++;
+                }
+                String name = text.substring(start, pos);
+                String raw = vars.get(name);
+                if (raw == null) {
+                    throw new IllegalStateException("unknown identifier " + name);
+                }
+                try {
+                    return Double.parseDouble(raw.strip());
+                } catch (NumberFormatException ex) {
+                    throw new IllegalStateException("not numeric " + name);
+                }
+            }
+            throw new IllegalStateException("unexpected char " + c);
+        }
     }
 
     private static MockDebugTrace linkedList(boolean accumulate) {
