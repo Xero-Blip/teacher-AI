@@ -17,23 +17,23 @@ import java.util.regex.Pattern;
  *
  * <p>通用模拟具备最小的词法屏蔽与表达式求值能力：</p>
  * <ul>
- *   <li>注释与字符串字面量在扫描前被屏蔽，字面量里的 {@code while True} / {@code 1/0}
- *       不会被误判为死循环或运行错误；</li>
+ *   <li>注释与字符串字面量（含跨行三引号）在扫描前被屏蔽，字面量里的
+ *       {@code while True} / {@code 1/0} 不会被误判为死循环或运行错误；</li>
  *   <li>赋值与 print 的右侧表达式支持变量引用、整数/浮点/字符串字面量、
- *       容器字面量与 {@code + - * / %} 四则运算，单变量对照可看到真实数值差异。</li>
+ *       容器字面量、字符串拼接与 {@code + - * / %} 四则运算，单变量对照可看到真实数值差异。</li>
  * </ul>
  */
 record MockDebugTrace(List<Frame> frames, Map<String, String> finalLocals, String finalOutput) {
 
     private static final int MAX_VALUE_LEN = 200;
-    /** 简单赋值：name = expr（排除 ==、+= 等复合运算符）。 */
+    /** 简单赋值：name = expr（排除 ==；复合赋值由 COMPOUND_ASSIGN 单独处理）。 */
     private static final Pattern ASSIGN = Pattern.compile("^([A-Za-z_]\\w*)\\s*=(?!=)(.+)$");
+    /** 复合赋值：name += / -= / *= expr。 */
+    private static final Pattern COMPOUND_ASSIGN = Pattern.compile("^([A-Za-z_]\\w*)\\s*([+\\-*])=\\s*(.+)$");
     /** 简单 print：print(expr)。 */
     private static final Pattern PRINT = Pattern.compile("^print\\((.+)\\)$");
     /** 仅由标识符构成的表达式，用于判定是否为纯变量引用。 */
     private static final Pattern IDENTIFIER = Pattern.compile("^[A-Za-z_]\\w*$");
-    /** 无法静态求值时的兜底描述。 */
-    private static final String UNRESOLVED = "<未求值表达式>";
 
     private static final String LINKED_LIST = """
             class Node:
@@ -88,16 +88,16 @@ record MockDebugTrace(List<Frame> frames, Map<String, String> finalLocals, Strin
      * 局部变量与标准输出增量，保证没有 codeBlockId 时代码仍可单步演示。
      */
     private static MockDebugTrace generic(String source) {
-        List<String> rawLines = source == null
-                ? List.of()
-                : Arrays.asList(source.replace("\r\n", "\n").split("\\R", -1));
+        String normalized = source == null ? "" : source.replace("\r\n", "\n");
+        List<String> rawLines = Arrays.asList(normalized.split("\\R", -1));
+        List<String> maskedLines = Arrays.asList(maskSource(normalized).split("\\R", -1));
         List<Frame> frames = new ArrayList<>();
         Map<String, String> vars = new LinkedHashMap<>();
         StringBuilder pending = new StringBuilder();
         for (int index = 0; index < rawLines.size(); index++) {
             String raw = rawLines.get(index);
             // 结构判定用屏蔽字面量的副本；取值与输出回到原文（两者长度与下标严格对齐）
-            String masked = stripLiterals(raw);
+            String masked = maskedLines.get(index);
             if (masked.isBlank()) {
                 continue;
             }
@@ -107,6 +107,18 @@ record MockDebugTrace(List<Frame> frames, Map<String, String> finalLocals, Strin
 
             int lead = masked.length() - masked.stripLeading().length();
             String trimmedMasked = masked.strip();
+            Matcher compound = COMPOUND_ASSIGN.matcher(trimmedMasked);
+            if (compound.matches()) {
+                String name = compound.group(1);
+                String op = compound.group(2);
+                String rhs = raw.substring(lead + compound.start(3), lead + compound.end(3));
+                String current = vars.getOrDefault(name, "0");
+                Double value = evalArithmetic("(" + current + ") " + op + " (" + rhs + ")", vars);
+                if (value != null) {
+                    vars.put(name, truncate(formatNumber(value)));
+                }
+                continue;
+            }
             Matcher assign = ASSIGN.matcher(trimmedMasked);
             if (assign.matches()) {
                 String name = assign.group(1);
@@ -124,56 +136,105 @@ record MockDebugTrace(List<Frame> frames, Map<String, String> finalLocals, Strin
     }
 
     /**
-     * 屏蔽注释与字符串字面量，保留长度与引号，避免字面量内容参与关键字判定或求值。
-     * 例：{@code print("while True")} → {@code print("##########")}。
+     * 对整个源码做词法屏蔽：注释与字符串字面量（含跨行三引号 {@code """} / {@code '''}）
+     * 的内容替换为占位符，返回与原文逐字符等长、换行结构不变的文本。
+     *
+     * <p>跨行跟踪三引号状态，避免“闭合行 {@code """; import os} 被当作字符串吞掉”
+     * 导致的安全黑名单绕过；同时保证教学 docstring 中的关键字不参与判定。</p>
      */
-    static String stripLiterals(String line) {
-        if (line == null || line.isEmpty()) {
+    static String maskSource(String source) {
+        if (source == null || source.isEmpty()) {
             return "";
         }
-        StringBuilder out = new StringBuilder(line.length());
+        String s = source.replace("\r\n", "\n").replace('\r', '\n');
+        StringBuilder out = new StringBuilder(s.length());
+        int n = s.length();
+        int i = 0;
         char quote = 0;
-        for (int i = 0; i < line.length(); i++) {
-            char c = line.charAt(i);
-            if (quote != 0) {
-                if (c == '\\' && i + 1 < line.length()) {
-                    out.append(' ').append(' ');
-                    i++;
-                } else if (c == quote) {
-                    out.append(quote);
-                    quote = 0;
+        boolean triple = false;
+        boolean comment = false;
+        while (i < n) {
+            char c = s.charAt(i);
+            if (comment) {
+                if (c == '\n') {
+                    comment = false;
+                    out.append('\n');
                 } else {
-                    out.append('#');
-                }
-            } else if (c == '#') {
-                while (out.length() < line.length()) {
                     out.append(' ');
                 }
-                break;
-            } else if (c == '"' || c == '\'') {
+                i++;
+                continue;
+            }
+            if (triple) {
+                if (c == quote && i + 2 < n && s.charAt(i + 1) == quote && s.charAt(i + 2) == quote) {
+                    out.append(c).append(c).append(c);
+                    i += 3;
+                    triple = false;
+                    quote = 0;
+                    continue;
+                }
+                if (c == '\\' && i + 1 < n) {
+                    out.append(' ');
+                    out.append(s.charAt(i + 1) == '\n' ? '\n' : ' ');
+                    i += 2;
+                    continue;
+                }
+                out.append(c == '\n' ? '\n' : '#');
+                i++;
+                continue;
+            }
+            if (quote != 0) {
+                if (c == '\\' && i + 1 < n) {
+                    out.append(' ').append(' ');
+                    i += 2;
+                    continue;
+                }
+                if (c == quote) {
+                    out.append(quote);
+                    quote = 0;
+                    i++;
+                    continue;
+                }
+                if (c == '\n') {
+                    quote = 0;
+                    out.append('\n');
+                    i++;
+                    continue;
+                }
+                out.append('#');
+                i++;
+                continue;
+            }
+            if (c == '#') {
+                comment = true;
+                out.append(' ');
+                i++;
+                continue;
+            }
+            if ((c == '"' || c == '\'') && i + 2 < n && s.charAt(i + 1) == c && s.charAt(i + 2) == c) {
+                quote = c;
+                triple = true;
+                out.append(c).append(c).append(c);
+                i += 3;
+                continue;
+            }
+            if (c == '"' || c == '\'') {
                 quote = c;
                 out.append(c);
-            } else {
-                out.append(c);
+                i++;
+                continue;
             }
+            out.append(c);
+            i++;
         }
         return out.toString();
     }
 
-    /** print 参数求值：逗号分隔多参数以空格连接，f-string 花括号内做变量替换。 */
+    /** print 参数求值：按顶层逗号拆参，逐参数识别 f-string，多参数以空格连接。 */
     private static String renderPrint(String args, Map<String, String> vars) {
         String raw = args.strip();
         if (raw.isEmpty()) {
             return "";
-        }
-        // f"..." / f'...'：字面量部分原样输出，{} 内求值
-        if (raw.length() >= 3 && (raw.charAt(0) == 'f' || raw.charAt(0) == 'F')
-                && (raw.charAt(1) == '"' || raw.charAt(1) == '\'')) {
-            String body = raw.substring(2);
-            if (!body.isEmpty() && (body.charAt(body.length() - 1) == '"' || body.charAt(body.length() - 1) == '\'')) {
-                body = body.substring(0, body.length() - 1);
-            }
-            return interpolate(body, vars);
         }
         List<String> parts = splitTopLevel(raw, ',');
         StringBuilder sb = new StringBuilder();
@@ -181,9 +242,36 @@ record MockDebugTrace(List<Frame> frames, Map<String, String> finalLocals, Strin
             if (i > 0) {
                 sb.append(' ');
             }
-            sb.append(evaluate(parts.get(i), vars));
+            sb.append(renderPrintArg(parts.get(i).strip(), vars));
         }
         return sb.toString();
+    }
+
+    private static String renderPrintArg(String arg, Map<String, String> vars) {
+        String fstring = asFStringBody(arg);
+        if (fstring != null) {
+            return interpolate(fstring, vars);
+        }
+        return evaluate(arg, vars);
+    }
+
+    /** 若整体是一个 f-string 字面量，返回其引号内的内容；否则 null。 */
+    private static String asFStringBody(String arg) {
+        if (arg.length() < 3) {
+            return null;
+        }
+        char prefix = arg.charAt(0);
+        if (prefix != 'f' && prefix != 'F') {
+            return null;
+        }
+        char q = arg.charAt(1);
+        if (q != '"' && q != '\'') {
+            return null;
+        }
+        if (arg.charAt(arg.length() - 1) != q) {
+            return null;
+        }
+        return arg.substring(2, arg.length() - 1);
     }
 
     private static String interpolate(String template, Map<String, String> vars) {
@@ -191,7 +279,13 @@ record MockDebugTrace(List<Frame> frames, Map<String, String> finalLocals, Strin
         int i = 0;
         while (i < template.length()) {
             char c = template.charAt(i);
-            if (c == '{' && i + 1 < template.length() && template.charAt(i + 1) != '{') {
+            if (c == '{' && i + 1 < template.length() && template.charAt(i + 1) == '{') {
+                sb.append('{');
+                i += 2;
+            } else if (c == '}' && i + 1 < template.length() && template.charAt(i + 1) == '}') {
+                sb.append('}');
+                i += 2;
+            } else if (c == '{') {
                 int end = template.indexOf('}', i);
                 if (end < 0) {
                     sb.append(template.substring(i));
@@ -199,9 +293,6 @@ record MockDebugTrace(List<Frame> frames, Map<String, String> finalLocals, Strin
                 }
                 sb.append(evaluate(template.substring(i + 1, end), vars));
                 i = end + 1;
-            } else if (c == '{' && i + 1 < template.length()) {
-                sb.append('{');
-                i += 2;
             } else {
                 sb.append(c);
                 i++;
@@ -211,36 +302,71 @@ record MockDebugTrace(List<Frame> frames, Map<String, String> finalLocals, Strin
     }
 
     /**
-     * 最小表达式求值：字符串字面量、整数、浮点、变量引用、容器字面量，
-     * 以及由 {@code + - * / %} 与括号构成的四则运算。无法求值时返回原表达式文本。
+     * 最小表达式求值：字符串字面量、变量引用、四则运算（含普通分组括号）、
+     * 字符串拼接，以及容器字面量（列表/元组/字典）。无法求值时返回原表达式文本。
      */
     static String evaluate(String expr, Map<String, String> vars) {
         String e = expr == null ? "" : expr.strip();
         if (e.isEmpty()) {
             return "";
         }
-        // 字符串字面量：去掉引号输出
-        if (e.length() >= 2) {
-            char q = e.charAt(0);
-            if ((q == '"' || q == '\'') && e.charAt(e.length() - 1) == q) {
-                return e.substring(1, e.length() - 1);
-            }
+        // 整体是一个字符串字面量：必须确认引号在同一字面量内闭合，避免 "a" + "b" 被误剥
+        String literal = asSingleStringLiteral(e);
+        if (literal != null) {
+            return literal;
         }
         // 纯变量引用：取当前值
         if (IDENTIFIER.matcher(e).matches()) {
             return vars.containsKey(e) ? vars.get(e) : e;
         }
-        // 容器字面量：原样展示（元素若为纯标识符则替换为其值）
-        if ((e.startsWith("[") && e.endsWith("]")) || (e.startsWith("(") && e.endsWith(")"))
-                || (e.startsWith("{") && e.endsWith("}"))) {
-            return resolveContainer(e, vars);
-        }
-        // 四则运算
+        // 四则运算（含普通分组括号，如 (x + 2) 不再被当成容器）
         Double numeric = evalArithmetic(e, vars);
         if (numeric != null) {
             return formatNumber(numeric);
         }
+        // 字符串拼接（+ 顶层拆分）
+        List<String> plusParts = splitTopLevel(e, '+');
+        if (plusParts.size() > 1) {
+            StringBuilder sb = new StringBuilder();
+            for (String part : plusParts) {
+                sb.append(evaluate(part, vars));
+            }
+            return sb.toString();
+        }
+        // 容器字面量：列表 / 字典 / 元组（有顶层逗号的括号）
+        if ((e.startsWith("[") && e.endsWith("]")) || (e.startsWith("{") && e.endsWith("}"))) {
+            return resolveContainer(e, vars);
+        }
+        if (e.startsWith("(") && e.endsWith(")")
+                && splitTopLevel(e.substring(1, e.length() - 1), ',').size() > 1) {
+            return resolveContainer(e, vars);
+        }
         return e;
+    }
+
+    /** 若整体是单个字符串字面量（首尾引号属于同一字面量），返回其内容；否则 null。 */
+    private static String asSingleStringLiteral(String e) {
+        if (e.length() < 2) {
+            return null;
+        }
+        char q = e.charAt(0);
+        if (q != '"' && q != '\'') {
+            return null;
+        }
+        StringBuilder sb = new StringBuilder();
+        for (int i = 1; i < e.length(); i++) {
+            char c = e.charAt(i);
+            if (c == '\\' && i + 1 < e.length()) {
+                sb.append(e.charAt(i + 1));
+                i++;
+                continue;
+            }
+            if (c == q) {
+                return i == e.length() - 1 ? sb.toString() : null;
+            }
+            sb.append(c);
+        }
+        return null;
     }
 
     private static String resolveContainer(String literal, Map<String, String> vars) {
@@ -284,7 +410,7 @@ record MockDebugTrace(List<Frame> frames, Map<String, String> finalLocals, Strin
         return Double.toString(value);
     }
 
-    /** 按顶层分隔符切分（忽略括号与引号内部的分隔符）。 */
+    /** 按顶层分隔符切分（忽略括号与引号内部的分隔符，并跳过转义引号）。 */
     private static List<String> splitTopLevel(String text, char delimiter) {
         List<String> parts = new ArrayList<>();
         int depth = 0;
@@ -293,7 +419,9 @@ record MockDebugTrace(List<Frame> frames, Map<String, String> finalLocals, Strin
         for (int i = 0; i < text.length(); i++) {
             char c = text.charAt(i);
             if (quote != 0) {
-                if (c == quote) {
+                if (c == '\\' && i + 1 < text.length()) {
+                    i++;
+                } else if (c == quote) {
                     quote = 0;
                 }
             } else if (c == '"' || c == '\'') {
@@ -311,7 +439,7 @@ record MockDebugTrace(List<Frame> frames, Map<String, String> finalLocals, Strin
         return parts;
     }
 
-    private static String truncate(String value) {
+    static String truncate(String value) {
         if (value == null) {
             return null;
         }

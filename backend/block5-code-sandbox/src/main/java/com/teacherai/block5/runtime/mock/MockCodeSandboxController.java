@@ -37,6 +37,7 @@ import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.function.IntPredicate;
+import java.util.regex.Pattern;
 
 /**
  * 区块 5 Mock 步进调试控制器：遵循统一调试协议（REST 指令 + SSE 事件流），
@@ -58,7 +59,6 @@ import java.util.function.IntPredicate;
 public class MockCodeSandboxController {
 
     private static final int MAX_SESSIONS = 10;
-    private static final int MAX_LOCAL_VALUE_LEN = 200;
     /** 单次输出上限 16KB，按 UTF-8 字节数计算（任务书第 61 行）。 */
     private static final int MAX_STDOUT_BYTES = 16 * 1024;
     /** 单会话可模拟的最大源码行数，避免超长代码把逐行快照放大成内存问题。 */
@@ -71,6 +71,12 @@ public class MockCodeSandboxController {
             "执行超过 5 秒超时阈值（可能存在死循环，例如链表指针形成了环），沙箱已安全中止。";
     private static final String ERROR_MESSAGE =
             "代码包含被禁止的操作或发生运行错误（如 import os / 文件 IO），已按安全策略中止。";
+    /** 死循环判定：词边界正则，避免 while 10 误中 while 1。 */
+    private static final Pattern INFINITE_LOOP = Pattern.compile(
+            "\\bwhile\\s+(?:true|1)\\s*:|\\biter\\s*\\(\\s*int\\s*,\\s*1\\s*\\)", Pattern.CASE_INSENSITIVE);
+    /** 运行错误判定：词边界正则，避免 praise 误中 raise、1/0.5 误中 1/0、is_open 误中 open。 */
+    private static final Pattern RUNTIME_ERROR = Pattern.compile(
+            "\\braise\\b|\\bZeroDivisionError\\b|\\bopen\\s*\\(|/\\s*0(?![.\\d])", Pattern.CASE_INSENSITIVE);
 
     private final LessonCodeQueryService lessonCodeQueryService;
     private final ConcurrentHashMap<String, MockDebugSession> sessions = new ConcurrentHashMap<>();
@@ -102,7 +108,12 @@ public class MockCodeSandboxController {
             throw new BusinessException(ErrorCode.BAD_REQUEST, "请提供 (versionId + codeBlockId) 或 customCode");
         }
 
-        // 安全预检同样只看屏蔽字面量后的代码，避免 print("import os") 被误拦
+        // 先做行数上限校验，再算一次“屏蔽字面量（含跨行三引号）后的代码”并复用
+        int lineCount = sourceCode == null ? 0 : sourceCode.split("\\R", -1).length;
+        if (lineCount > MAX_SOURCE_LINES) {
+            throw new BusinessException(ErrorCode.BAD_REQUEST,
+                    "代码行数超过模拟上限 " + MAX_SOURCE_LINES + " 行，请拆分后再调试");
+        }
         String codeOnly = codeOnly(sourceCode);
         for (String forbidden : BLACKLIST) {
             if (codeOnly.contains(forbidden)) {
@@ -111,7 +122,7 @@ public class MockCodeSandboxController {
         }
 
         String sessionId = "dbg-" + UUID.randomUUID().toString().replace("-", "").substring(0, 10);
-        MockDebugSession session = new MockDebugSession(sessionId, versionId, codeBlockId, language, sourceCode);
+        MockDebugSession session = new MockDebugSession(sessionId, versionId, codeBlockId, language, sourceCode, codeOnly);
         sessions.put(sessionId, session);
         return ApiResponse.ok(session.toDto());
     }
@@ -144,25 +155,27 @@ public class MockCodeSandboxController {
             throw new BusinessException(ErrorCode.INVALID_DEBUG_COMMAND, "调试指令不能为空");
         }
         DebugCommandType cmd = req.command();
-        switch (cmd) {
-            case SET_BREAKPOINT -> {
-                session.breakpoints.clear();
-                if (req.breakpoints() != null) {
-                    session.breakpoints.addAll(req.breakpoints());
+        synchronized (session) {
+            switch (cmd) {
+                case SET_BREAKPOINT -> {
+                    session.breakpoints.clear();
+                    if (req.breakpoints() != null) {
+                        session.breakpoints.addAll(req.breakpoints());
+                    }
                 }
-            }
-            case RUN -> {
-                session.frameIndex = -1;
-                session.advance(line -> session.breakpoints.isEmpty() || session.breakpoints.contains(line));
-            }
-            case STEP -> session.advance(line -> true);
-            case CONTINUE -> session.advance(session.breakpoints::contains);
-            case STOP -> {
-                session.status = "STOPPED";
-                session.pushEvent(new DebugEventDTO(
-                        sessionId, DebugEventType.COMPLETED, null,
-                        Map.of(), "[Mock Runtime] 调试会话已手动停止\n", "用户主动结束调试"
-                ));
+                case RUN -> {
+                    session.frameIndex = -1;
+                    session.advance(line -> session.breakpoints.isEmpty() || session.breakpoints.contains(line));
+                }
+                case STEP -> session.advance(line -> true);
+                case CONTINUE -> session.advance(session.breakpoints::contains);
+                case STOP -> {
+                    session.status = "STOPPED";
+                    session.pushEvent(new DebugEventDTO(
+                            sessionId, DebugEventType.COMPLETED, null,
+                            Map.of(), "[Mock Runtime] 调试会话已手动停止\n", "用户主动结束调试"
+                    ));
+                }
             }
         }
         return ApiResponse.ok(new DebugCommandAckDTO(true, session.status));
@@ -200,33 +213,19 @@ public class MockCodeSandboxController {
         return s;
     }
 
-    /** 屏蔽注释与字符串字面量后的代码，用于关键字类判定。 */
+    /** 屏蔽注释与字符串字面量（含跨行三引号）后的代码，用于关键字类判定。 */
     private static String codeOnly(String source) {
-        if (source == null) {
-            return "";
-        }
-        StringBuilder sb = new StringBuilder(source.length());
-        for (String line : source.replace("\r\n", "\n").split("\\R", -1)) {
-            sb.append(MockDebugTrace.stripLiterals(line)).append('\n');
-        }
-        return sb.toString();
+        return MockDebugTrace.maskSource(source);
     }
 
     private static Map<String, String> stableLocals(Map<String, String> locals) {
         Map<String, String> ordered = new TreeMap<>();
         if (locals != null) {
             for (Map.Entry<String, String> entry : locals.entrySet()) {
-                ordered.put(entry.getKey(), truncate(entry.getValue()));
+                ordered.put(entry.getKey(), MockDebugTrace.truncate(entry.getValue()));
             }
         }
         return Collections.unmodifiableMap(ordered);
-    }
-
-    private static String truncate(String value) {
-        if (value == null) {
-            return null;
-        }
-        return value.length() <= MAX_LOCAL_VALUE_LEN ? value : value.substring(0, MAX_LOCAL_VALUE_LEN);
     }
 
     /** 按 UTF-8 字节截断 stdout，且不切断多字节字符。 */
@@ -265,14 +264,11 @@ public class MockCodeSandboxController {
     }
 
     private static boolean looksLikeInfiniteLoop(String codeOnlySource) {
-        String lower = codeOnlySource.toLowerCase();
-        return lower.contains("while true") || lower.contains("while 1") || lower.contains("iter(int, 1)");
+        return INFINITE_LOOP.matcher(codeOnlySource).find();
     }
 
     private static boolean looksLikeRuntimeError(String codeOnlySource) {
-        String lower = codeOnlySource.toLowerCase();
-        return lower.contains("raise ") || lower.contains("1/0") || lower.contains("zerodivisionerror")
-                || lower.contains("open(");
+        return RUNTIME_ERROR.matcher(codeOnlySource).find();
     }
 
     private static final class MockDebugSession {
@@ -290,21 +286,16 @@ public class MockCodeSandboxController {
         volatile String status = "READY";
         int frameIndex = -1;
 
-        MockDebugSession(String sessionId, String versionId, String codeBlockId, String language, String sourceCode) {
+        MockDebugSession(String sessionId, String versionId, String codeBlockId, String language,
+                         String sourceCode, String codeOnlySource) {
             this.sessionId = sessionId;
             this.versionId = versionId;
             this.codeBlockId = codeBlockId;
             this.language = language;
             this.sourceCode = sourceCode;
-            String codeOnly = codeOnly(sourceCode);
-            int lineCount = sourceCode == null ? 0 : sourceCode.split("\\R", -1).length;
-            if (lineCount > MAX_SOURCE_LINES) {
-                throw new BusinessException(ErrorCode.BAD_REQUEST,
-                        "代码行数超过模拟上限 " + MAX_SOURCE_LINES + " 行，请拆分后再调试");
-            }
             this.trace = MockDebugTrace.forSource(language, sourceCode);
-            this.timeoutDemo = looksLikeInfiniteLoop(codeOnly);
-            this.errorDemo = !this.timeoutDemo && looksLikeRuntimeError(codeOnly);
+            this.timeoutDemo = looksLikeInfiniteLoop(codeOnlySource);
+            this.errorDemo = !this.timeoutDemo && looksLikeRuntimeError(codeOnlySource);
         }
 
         CodeSessionDTO toDto() {
@@ -315,7 +306,7 @@ public class MockCodeSandboxController {
             return List.copyOf(history);
         }
 
-        void advance(IntPredicate shouldPause) {
+        synchronized void advance(IntPredicate shouldPause) {
             // 安全熔断优先：命中死循环 / 非法操作时直接推送教学化 TIMEOUT / ERROR，绝不空转
             if (timeoutDemo) {
                 status = "TIMEOUT";
@@ -348,13 +339,11 @@ public class MockCodeSandboxController {
                     output.toString(), message));
         }
 
-        void pushEvent(DebugEventDTO event) {
+        synchronized void pushEvent(DebugEventDTO event) {
             DebugEventDTO normalized = normalize(event);
-            synchronized (history) {
-                history.addLast(normalized);
-                while (history.size() > MAX_EVENT_HISTORY) {
-                    history.removeFirst();
-                }
+            history.addLast(normalized);
+            while (history.size() > MAX_EVENT_HISTORY) {
+                history.removeFirst();
             }
             for (SseEmitter emitter : List.copyOf(emitters)) {
                 try {

@@ -304,6 +304,91 @@ class CodeSandboxControllerTest {
     }
 
 
+    @Test
+    @DisplayName("复审①：跨行三引号不得绕过安全预检")
+    void tripleQuotedStringDoesNotBypassBlacklist() {
+        MockCodeSandboxController controller = controllerWith();
+        String src = "x = \"\"\"\n\"\"\"; import os\nprint(os.getcwd())";
+        assertThatThrownBy(() -> controller.createSession(
+                new CreateCodeSessionRequest(null, null, src, "python")))
+                .isInstanceOf(BusinessException.class)
+                .extracting(ex -> ((BusinessException) ex).getErrorCode())
+                .isEqualTo(ErrorCode.SANDBOX_SECURITY_BLOCKED);
+    }
+
+    @Test
+    @DisplayName("复审①：教学 docstring 里的 while True 不得误判 TIMEOUT")
+    void docstringDoesNotTriggerTimeout() {
+        MockCodeSandboxController controller = controllerWith();
+        String src = "\"\"\"\n本例演示 while True 死循环\n\"\"\"\nx = 1\nprint(x)";
+        String sid = newSession(controller, new CreateCodeSessionRequest(null, null, src, "python"));
+        List<DebugEventDTO> events = stepToEnd(controller, sid);
+        assertThat(events).noneMatch(e -> e.eventType() == DebugEventType.TIMEOUT);
+        assertThat(events.get(events.size() - 1).eventType()).isEqualTo(DebugEventType.COMPLETED);
+        assertThat(events.get(events.size() - 1).stdoutDelta()).contains("1");
+    }
+
+    @Test
+    @DisplayName("复审①：词边界——正常代码不得误熔断，带空格 1 / 0 要判 ERROR")
+    void wordBoundaryMatching() {
+        MockCodeSandboxController controller = controllerWith();
+        String[] normal = {
+                "x = 1\nwhile 10 > x:\n    pass\n",
+                "praise = 1\nprint(praise)\n",
+                "x = 1/0.5\nprint(x)\n",
+                "def is_open():\n    pass\n"
+        };
+        for (String src : normal) {
+            String sid = newSession(controller, new CreateCodeSessionRequest(null, null, src, "python"));
+            List<DebugEventDTO> ev = stepToEnd(controller, sid);
+            assertThat(ev).noneMatch(e -> e.eventType() == DebugEventType.TIMEOUT
+                    || e.eventType() == DebugEventType.ERROR);
+        }
+        String div = newSession(controller,
+                new CreateCodeSessionRequest(null, null, "x = 1 / 0\n", "python"));
+        List<DebugEventDTO> divEv = stepToEnd(controller, div);
+        assertThat(divEv.get(divEv.size() - 1).eventType()).isEqualTo(DebugEventType.ERROR);
+    }
+
+    @Test
+    @DisplayName("复审②：括号算术、字符串拼接、多参数 f-string 输出正确")
+    void expressionRenderingFixes() {
+        MockCodeSandboxController controller = controllerWith();
+
+        List<DebugEventDTO> parensEvents = stepToEnd(controller, newSession(controller,
+                new CreateCodeSessionRequest(null, null,
+                        "x = 1\ny = (x + 2)\nz = y + 1\nprint(y, z)\n", "python")));
+        DebugEventDTO parens = parensEvents.get(parensEvents.size() - 1);
+        assertThat(parens.stdoutDelta()).contains("3 4");
+        assertThat(parens.locals()).containsEntry("y", "3").containsEntry("z", "4");
+
+        List<DebugEventDTO> concatEvents = stepToEnd(controller, newSession(controller,
+                new CreateCodeSessionRequest(null, null,
+                        "s = \"hello\" + \" world\"\nprint(s)\n", "python")));
+        DebugEventDTO concat = concatEvents.get(concatEvents.size() - 1);
+        assertThat(concat.stdoutDelta()).contains("hello world");
+        assertThat(concat.locals()).containsEntry("s", "hello world");
+
+        List<DebugEventDTO> fstrEvents = stepToEnd(controller, newSession(controller,
+                new CreateCodeSessionRequest(null, null,
+                        "x = 1\nprint(f\"x={x}\", x)\n", "python")));
+        DebugEventDTO fstr = fstrEvents.get(fstrEvents.size() - 1);
+        assertThat(fstr.stdoutDelta()).contains("x=1 1");
+    }
+
+    @Test
+    @DisplayName("复审②：支持 += / -= / *= 复合赋值")
+    void compoundAssignmentSupported() {
+        MockCodeSandboxController controller = controllerWith();
+        List<DebugEventDTO> events = stepToEnd(controller, newSession(controller,
+                new CreateCodeSessionRequest(null, null,
+                        "x = 1\nx += 2\nx *= 3\nprint(x)\n", "python")));
+        DebugEventDTO done = events.get(events.size() - 1);
+        assertThat(done.stdoutDelta()).contains("9");
+        assertThat(done.locals()).containsEntry("x", "9");
+    }
+
+
     private static DebugEventDTO lastEvent(MockCodeSandboxController controller, String sessionId) {
         List<DebugEventDTO> events = controller.eventHistory(sessionId);
         assertThat(events).isNotEmpty();
