@@ -2,6 +2,7 @@ package com.teacherai.contract.chat;
 
 import java.util.List;
 
+/** 结构化教学意图快照 DTO（核心槽位、绑定资料与缺项列表）。 */
 public record IntentSnapshotDTO(
         String topic,                   // 课题名称（必填）
         String targetAudience,          // 授课对象/学段（必填，如“大二计算机专业”）

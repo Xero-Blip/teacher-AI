@@ -1,5 +1,6 @@
 package com.teacherai.block2.parser;
 
+import com.teacherai.block2.config.ConditionalOnRealKnowledgeRag;
 import org.apache.pdfbox.Loader;
 import org.apache.pdfbox.pdmodel.PDDocument;
 import org.apache.pdfbox.pdmodel.PDDocumentInformation;
@@ -13,17 +14,9 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
 
-/**
- * PDF 解析器（Apache PDFBox 3.x）：<b>逐页</b>抽取正文，证据锚点精确到 “第 X 页”。
- *
- * <p>为什么必须逐页？RAG 要抑制大模型幻觉，区块 3 生成讲义时需要能标注
- * “本结论来自《xxx.pdf》第 12 页”，一次性抽取整篇文本就丢掉了页码锚点。</p>
- *
- * <p>PDFBox 3 的 API 变更要点：{@code PDDocument.load(File)} 已被移除，统一改为
- * {@link Loader#loadPDF(java.io.File)}；{@link PDDocument} 实现 {@link AutoCloseable}，
- * 必须 try-with-resources 关闭，否则 Windows 上会锁住文件句柄导致原件删不掉。</p>
- */
+/** PDF 解析器（Apache PDFBox 3.x）：逐页抽取正文并保留 P.{页码} 证据锚点，单页异常自动跳过。 */
 @Component
+@ConditionalOnRealKnowledgeRag
 public class PdfMaterialParser implements MaterialParser {
 
     private static final Logger log = LoggerFactory.getLogger(PdfMaterialParser.class);
@@ -45,7 +38,7 @@ public class PdfMaterialParser implements MaterialParser {
             }
             PDDocumentInformation info = document.getDocumentInformation();
             if (info != null) {
-                title = TextNormalizer.truncate(info.getTitle(), 255);
+                title = TextNormalizer.truncate(info.getTitle(), TextNormalizer.MAX_TITLE_LENGTH);
             }
             int pageCount = document.getNumberOfPages();
             PDFTextStripper stripper = new PDFTextStripper();

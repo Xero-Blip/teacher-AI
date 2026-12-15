@@ -1,6 +1,9 @@
 package com.teacherai.block2.service;
 
+import com.teacherai.block2.config.ConditionalOnRealKnowledgeRag;
 import com.teacherai.block2.config.KnowledgeProperties;
+import com.teacherai.block2.index.QueryTerms;
+import com.teacherai.block2.index.VectorIndexService;
 import com.teacherai.block2.repository.KbMaterialRepository;
 import com.teacherai.block2.repository.entity.KbMaterialEntity;
 import com.teacherai.contract.knowledge.EvidenceChunkDTO;
@@ -8,7 +11,6 @@ import com.teacherai.contract.knowledge.KnowledgeRetrievalService;
 import com.teacherai.contract.knowledge.MaterialStatus;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
-import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.stereotype.Service;
 
 import java.util.ArrayList;
@@ -20,22 +22,9 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
-/**
- * 真实证据检索服务（RAG Retrieval）：{@code teacherai.mock.block2-rag=false} 时生效，
- * 与 {@code MockKnowledgeRetrievalService} 互斥，切换只改一个开关、不动一行代码。
- *
- * <p>检索流水线（4 步）：</p>
- * <ol>
- *   <li><b>范围收敛</b>：只取本项目且状态 READY 的资料；若区块 3 传了 {@code boundMaterialIds}，
- *       取交集——<b>交集为空就直接返回空列表</b>，这是“零越权串库”的最后一道闸门；</li>
- *   <li><b>查询向量化</b>：调区块 1 {@code ModelAdapterClient.embed()}，与切片向量同一空间；</li>
- *   <li><b>混合打分</b>：{@code score = w·余弦相似度 + (1-w)·关键词命中率}，
- *       纯向量对专业符号（O(n)、next 指针）不敏感，用关键词通道补足；</li>
- *   <li><b>噪声过滤 + Top-K</b>：低于阈值的丢弃，按分数倒序取前 K 条。</li>
- * </ol>
- */
+/** 真实 RAG 证据检索实现：项目与绑定资料交集收敛 + 向量余弦/中文二元组混合打分 + Top-K 召回。 */
 @Service
-@ConditionalOnProperty(name = "teacherai.mock.block2-rag", havingValue = "false")
+@ConditionalOnRealKnowledgeRag
 public class KnowledgeRetrievalServiceImpl implements KnowledgeRetrievalService {
 
     private static final Logger log = LoggerFactory.getLogger(KnowledgeRetrievalServiceImpl.class);
@@ -158,10 +147,7 @@ public class KnowledgeRetrievalServiceImpl implements KnowledgeRetrievalService 
     }
 
     private double clampWeight(double weight) {
-        if (Double.isNaN(weight)) {
-            return 0.6;
-        }
-        return Math.max(0.0, Math.min(1.0, weight));
+        return Double.isNaN(weight) ? 0.6 : Math.clamp(weight, 0.0, 1.0);
     }
 
     private double round(double value) {

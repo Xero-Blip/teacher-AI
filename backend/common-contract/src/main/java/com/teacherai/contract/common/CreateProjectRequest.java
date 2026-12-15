@@ -3,6 +3,7 @@ package com.teacherai.contract.common;
 import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.Size;
 
+/** 创建备课项目请求（名称与学科）。 */
 public record CreateProjectRequest(
         @NotBlank(message = "项目名称不能为空")
         @Size(max = 128, message = "项目名称长度不能超过 128 个字符")

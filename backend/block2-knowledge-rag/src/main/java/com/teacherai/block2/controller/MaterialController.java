@@ -1,5 +1,6 @@
 package com.teacherai.block2.controller;
 
+import com.teacherai.block2.config.ConditionalOnRealKnowledgeRag;
 import com.teacherai.block2.service.MaterialService;
 import com.teacherai.contract.common.ApiResponse;
 import com.teacherai.contract.common.PageResult;
@@ -7,8 +8,6 @@ import com.teacherai.contract.common.ProjectOwnershipChecker;
 import com.teacherai.contract.knowledge.EvidenceChunkDTO;
 import com.teacherai.contract.knowledge.MaterialSummaryDTO;
 import com.teacherai.contract.knowledge.MaterialUploadResponse;
-import org.slf4j.MDC;
-import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.http.MediaType;
 import org.springframework.web.bind.annotation.DeleteMapping;
 import org.springframework.web.bind.annotation.GetMapping;
@@ -25,17 +24,16 @@ import java.util.List;
  * 区块 2 真实 REST 控制器：{@code teacherai.mock.block2-rag=false} 时生效。
  *
  * <p>四个端点与前端 / Swagger 完全对齐（与 {@code MockMaterialController} 同路径同签名），
- * 因此组长前端在 Mock 与真实实现之间切换时<b>零改动</b>。</p>
+ * 因此组长前端在 Mock 与真实实现之间切换时<b>零改动</b>；全链路 {@code traceId} 由区块 1
+ * {@code ApiResponseTraceAdvice} 自动注入。</p>
  *
  * <p>归属校验一律放在 Controller 主线程做：异步 Worker 线程里没有 HTTP 请求上下文
  * 与教师身份，不能也不该再调 {@link ProjectOwnershipChecker#requireOwnedProject}。</p>
  */
 @RestController
 @RequestMapping("/api")
-@ConditionalOnProperty(name = "teacherai.mock.block2-rag", havingValue = "false")
+@ConditionalOnRealKnowledgeRag
 public class MaterialController {
-
-    private static final String MDC_TRACE_ID = "traceId";
 
     private final MaterialService materialService;
     private final ProjectOwnershipChecker projectOwnershipChecker;
@@ -55,7 +53,7 @@ public class MaterialController {
             @RequestParam("file") MultipartFile file,
             @RequestParam(value = "usageTag", required = false) String usageTag) {
         projectOwnershipChecker.requireOwnedProject(projectId);
-        return ApiResponse.ok(materialService.upload(projectId, file, usageTag), traceId());
+        return ApiResponse.ok(materialService.upload(projectId, file, usageTag));
     }
 
     /**
@@ -64,7 +62,7 @@ public class MaterialController {
     @GetMapping("/projects/{projectId}/materials")
     public ApiResponse<List<MaterialSummaryDTO>> listMaterials(@PathVariable String projectId) {
         projectOwnershipChecker.requireOwnedProject(projectId);
-        return ApiResponse.ok(materialService.listMaterials(projectId), traceId());
+        return ApiResponse.ok(materialService.listMaterials(projectId));
     }
 
     /**
@@ -75,7 +73,7 @@ public class MaterialController {
             @PathVariable String materialId,
             @RequestParam(defaultValue = "0") int page,
             @RequestParam(defaultValue = "20") int size) {
-        return ApiResponse.ok(materialService.listChunks(materialId, page, size), traceId());
+        return ApiResponse.ok(materialService.listChunks(materialId, page, size));
     }
 
     /**
@@ -83,14 +81,6 @@ public class MaterialController {
      */
     @DeleteMapping("/materials/{materialId}")
     public ApiResponse<Boolean> deleteMaterial(@PathVariable String materialId) {
-        return ApiResponse.ok(materialService.deleteMaterial(materialId), traceId());
-    }
-
-    /**
-     * 与区块 1 保持一致：traceId 由 block1 的 TraceIdFilter 写入 SLF4J MDC，
-     * 这里用 {@link MDC} 读取即可，无需（也不允许）import 其它区块的类。
-     */
-    private String traceId() {
-        return MDC.get(MDC_TRACE_ID);
+        return ApiResponse.ok(materialService.deleteMaterial(materialId));
     }
 }

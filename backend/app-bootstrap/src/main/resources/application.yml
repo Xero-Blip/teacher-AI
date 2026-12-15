@@ -1,3 +1,8 @@
+# ==============================================================================
+# Teacher-AI 后端主配置（零外部依赖开箱即用：内置 H2 MySQL 兼容库 + 分区块 Mock 开关）
+# 如需覆盖密钥、切换本地 MySQL 8.0 或关闭单个区块 Mock，请创建 application-local.yml（已忽略入库）
+# ==============================================================================
+
 spring:
   application:
     name: teacher-ai-backend
@@ -29,18 +34,22 @@ springdoc:
     tags-sorter: alpha
     operations-sorter: alpha
 
-# 全局 Mock 开关（按模块逐一关闭以完成 M3 联调）
+# ------------------------------------------------------------------------------
+# 五区块并行联调 Mock 总控开关
+# M3 联调关闭顺序：block1-ai -> block2-rag / block4-lesson -> block3-chat -> block5-runtime
+# ------------------------------------------------------------------------------
 teacherai:
   mock:
-    block1-ai: true
-    block1-task: false
-    block2-rag: true
-    block3-chat: true
-    block4-lesson: true
-    block4-code: true
-    block5-runtime: true
+    block1-ai: true       # 控制 Block1 模型适配器（同步映射至 app.ai.mock）
+    block2-rag: true      # false 时激活 Block2 真实多格式解析 + 滑动窗口切片 + 本地混合 RAG
+    block3-chat: true     # false 时激活 Block3 真实多轮意图状态机与编排引擎
+    block4-lesson: true   # false 时激活 Block4 真实不可变版本库与 POI 导出引擎
+    block4-code: true     # 预留：区块 4 代码块只读查询独立开关（当前与 block4-lesson 共用实现）
+    block5-runtime: true  # false 时激活 Block5 真实 Python bdb / Docker 受限沙箱内核
 
-# 区块 1 AI 适配层配置（严禁将真实 API Key 提交至 Git，请使用环境变量或 application-local.yml）
+# ------------------------------------------------------------------------------
+# Block 1：AI 模型适配中台与基础设施底座
+# ------------------------------------------------------------------------------
 app:
   ai:
     mock: ${teacherai.mock.block1-ai:true}
@@ -62,3 +71,18 @@ app:
     sse-heartbeat-interval-ms: 25000
     storage-root: ../storage
     seed-demo-project: true
+
+  # ----------------------------------------------------------------------------
+  # Block 2：知识库解析与混合 RAG 检索参数（仅在 teacherai.mock.block2-rag=false 时生效）
+  # ----------------------------------------------------------------------------
+  kb:
+    chunk-max-chars: 420
+    chunk-overlap-chars: 60
+    chunk-min-chars: 80
+    embed-batch-size: 24
+    vector-weight: 0.6
+    similarity-threshold: 0.08
+    default-top-k: 6
+    parse-core-pool-size: 2
+    parse-max-pool-size: 4
+    parse-queue-capacity: 200

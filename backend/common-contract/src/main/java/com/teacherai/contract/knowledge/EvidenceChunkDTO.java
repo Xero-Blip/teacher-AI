@@ -1,5 +1,6 @@
 package com.teacherai.contract.knowledge;
 
+/** 带来源锚点（页码/时间/行号）的知识库证据切片 DTO。 */
 public record EvidenceChunkDTO(
         String chunkId,
         String materialId,

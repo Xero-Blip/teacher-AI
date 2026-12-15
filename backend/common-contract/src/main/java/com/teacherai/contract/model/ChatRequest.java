@@ -2,6 +2,7 @@ package com.teacherai.contract.model;
 
 import java.util.List;
 
+/** 统一大模型多轮对话请求 DTO。 */
 public record ChatRequest(
         String projectId,
         String scene,

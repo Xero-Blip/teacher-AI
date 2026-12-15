@@ -1,27 +1,6 @@
 package com.teacherai.block2.parser;
 
-/**
- * 证据锚点（sourceLocator）的唯一格式化入口。
- *
- * <p>为什么要集中在这里？因为 {@code EvidenceChunkDTO.sourceLocator} 会被前端直接展示在
- * <b>引用角标</b>与<b>证据抽屉</b>里，格式必须<b>简洁、统一、可辨识</b>。如果让每个解析器各自
- * 拼字符串，很容易出现「PDF 和 PPTX 都叫第 N 页、前端分不清是页还是幻灯片」这类问题。</p>
- *
- * <p>统一格式约定（长度均远小于 kb_chunk.source_locator 的 VARCHAR(64)）：</p>
- * <table border="1">
- *   <caption>锚点格式对照</caption>
- *   <tr><th>资料类型</th><th>格式</th><th>示例</th></tr>
- *   <tr><td>PDF</td><td>{@code P.{页码}}</td><td>{@code P.12}</td></tr>
- *   <tr><td>PPTX</td><td>{@code Slide {幻灯片号}}</td><td>{@code Slide 5}</td></tr>
- *   <tr><td>DOCX 段落</td><td>{@code ¶{段号}} / {@code ¶{起}-{止}}</td><td>{@code ¶18}、{@code ¶12-15}</td></tr>
- *   <tr><td>DOCX 表格</td><td>{@code Tbl.{表号}}</td><td>{@code Tbl.2}</td></tr>
- *   <tr><td>文本 / 源码</td><td>{@code L.{起}-{止}}</td><td>{@code L.61-120}</td></tr>
- *   <tr><td>音频 / 视频</td><td>{@code 分:秒} 或 {@code 起-止}</td><td>{@code 03:20}、{@code 03:20-05:40}</td></tr>
- *   <tr><td>视频关键帧</td><td>{@code 分:秒}（sectionTitle 标注为「视频关键帧」）</td><td>{@code 03:20}</td></tr>
- * </table>
- *
- * <p>改动格式只需要改这一个类，解析器、检索、前端展示会同时生效。</p>
- */
+/** 证据锚点统一格式化工具（P.页码 / Slide 页 / ¶段号 / Tbl.表号 / L.行号 / mm:ss）。 */
 public final class SourceLocator {
 
     /** 无法确定位置时的兜底值（与整体英文短格式保持一致，实际极少触发）。 */

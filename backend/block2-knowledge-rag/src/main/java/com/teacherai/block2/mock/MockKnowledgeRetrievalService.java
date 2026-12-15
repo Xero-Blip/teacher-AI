@@ -23,7 +23,7 @@ public class MockKnowledgeRetrievalService implements KnowledgeRetrievalService 
                     "数据结构第2章-线性表与单链表.pdf",
                     0,
                     "单链表由若干结点组成，每个结点包含数据域 data 和指针域 next，逻辑上相邻的元素在物理内存中不必连续。",
-                    "第 8 页",
+                    "P.8",
                     0.94
             ),
             new EvidenceChunkDTO(
@@ -32,7 +32,7 @@ public class MockKnowledgeRetrievalService implements KnowledgeRetrievalService 
                     "数据结构第2章-线性表与单链表.pdf",
                     1,
                     "在结点 p 后插入新结点 s 时，必须先执行 s.next = p.next，再执行 p.next = s，否则会导致后继链表丢失（断链）。",
-                    "第 14 页",
+                    "P.14",
                     0.91
             ),
             new EvidenceChunkDTO(
@@ -41,7 +41,7 @@ public class MockKnowledgeRetrievalService implements KnowledgeRetrievalService 
                     "数据结构第2章-线性表与单链表.pdf",
                     2,
                     "按位查找单链表第 i 个结点需要从头指针顺序遍历，平均时间复杂度为 O(n)；已知前驱结点时的插入和删除时间复杂度为 O(1)。",
-                    "第 19 页",
+                    "P.19",
                     0.87
             )
     );

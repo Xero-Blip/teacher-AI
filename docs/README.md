@@ -2,6 +2,10 @@
 
 本目录存放 `teacher-AI` 项目的分工任务书、架构设计与分模块建表 SQL。
 
+## 架构设计与代码讲解（`docs/architecture/`）
+
+- [backend-architecture.md](architecture/backend-architecture.md) — 后端七模块架构全景图、跨区块契约矩阵、分层规范、主链路时序图与 5 分钟看代码答辩讲解路线图
+
 ## 分模块任务书（`docs/tasks/`）
 
 | 编号 | 区块名称 | 对应代码模块 | 数据表前缀 | 任务书文档 |

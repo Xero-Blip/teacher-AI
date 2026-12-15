@@ -3,6 +3,7 @@ package com.teacherai.block2.mock;
 import com.teacherai.contract.common.ApiResponse;
 import com.teacherai.contract.common.BusinessException;
 import com.teacherai.contract.common.ErrorCode;
+import com.teacherai.contract.common.IdGenerator;
 import com.teacherai.contract.common.PageResult;
 import com.teacherai.contract.common.ProjectOwnershipChecker;
 import com.teacherai.contract.knowledge.EvidenceChunkDTO;
@@ -12,6 +13,7 @@ import com.teacherai.contract.knowledge.MaterialUploadResponse;
 import com.teacherai.contract.task.TaskEventPublisher;
 import com.teacherai.contract.task.TaskStatus;
 import com.teacherai.contract.task.TaskType;
+import jakarta.annotation.PreDestroy;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.http.MediaType;
 import org.springframework.web.bind.annotation.DeleteMapping;
@@ -26,10 +28,10 @@ import org.springframework.web.multipart.MultipartFile;
 import java.time.Instant;
 import java.util.List;
 import java.util.Map;
-import java.util.UUID;
-import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
 /**
  * 区块 2 Mock REST 控制器：供 Swagger 聚合展示与组长前端 Tab 1 联调演示 SSE 解析进度。
@@ -42,6 +44,11 @@ public class MockMaterialController {
     private final ProjectOwnershipChecker projectOwnershipChecker;
     private final TaskEventPublisher taskEventPublisher;
     private final ConcurrentHashMap<String, CopyOnWriteArrayList<MaterialSummaryDTO>> materialsByProject = new ConcurrentHashMap<>();
+    private final ExecutorService mockParseExecutor = Executors.newFixedThreadPool(2, runnable -> {
+        Thread thread = new Thread(runnable, "kb-mock-parse");
+        thread.setDaemon(true);
+        return thread;
+    });
 
     public MockMaterialController(ProjectOwnershipChecker projectOwnershipChecker,
                                   TaskEventPublisher taskEventPublisher) {
@@ -60,7 +67,7 @@ public class MockMaterialController {
         }
         String fileName = file.getOriginalFilename() == null ? "slide.pdf" : file.getOriginalFilename();
         String fileType = extractExt(fileName);
-        String materialId = "mat-" + UUID.randomUUID().toString().replace("-", "").substring(0, 10);
+        String materialId = IdGenerator.prefixed("mat-", 10);
         String taskId = taskEventPublisher.createTask(projectId, TaskType.PARSE, "收到资料《" + fileName + "》，排队解析中");
 
         MaterialSummaryDTO initial = new MaterialSummaryDTO(
@@ -68,7 +75,7 @@ public class MockMaterialController {
         );
         ensureProjectList(projectId).add(0, initial);
 
-        CompletableFuture.runAsync(() -> simulateAsyncParse(projectId, materialId, taskId, fileName, fileType, usageTag));
+        mockParseExecutor.submit(() -> simulateAsyncParse(projectId, materialId, taskId, fileName, fileType, usageTag));
 
         return ApiResponse.ok(new MaterialUploadResponse(materialId, taskId, MaterialStatus.PENDING));
     }
@@ -93,6 +100,7 @@ public class MockMaterialController {
         for (CopyOnWriteArrayList<MaterialSummaryDTO> list : materialsByProject.values()) {
             for (MaterialSummaryDTO item : list) {
                 if (item.materialId().equals(materialId)) {
+                    projectOwnershipChecker.requireOwnedProject(item.projectId());
                     if (item.status() == MaterialStatus.PARSING) {
                         throw new BusinessException(ErrorCode.MATERIAL_PARSING_LOCKED);
                     }
@@ -102,6 +110,11 @@ public class MockMaterialController {
             }
         }
         throw new BusinessException(ErrorCode.MATERIAL_NOT_FOUND, "资料不存在: " + materialId);
+    }
+
+    @PreDestroy
+    void shutdownExecutor() {
+        mockParseExecutor.shutdownNow();
     }
 
     private CopyOnWriteArrayList<MaterialSummaryDTO> ensureProjectList(String projectId) {

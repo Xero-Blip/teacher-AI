@@ -1,5 +1,6 @@
 package com.teacherai.block2.parser;
 
+import com.teacherai.block2.config.ConditionalOnRealKnowledgeRag;
 import org.apache.poi.sl.usermodel.Placeholder;
 import org.apache.poi.xslf.usermodel.XMLSlideShow;
 import org.apache.poi.xslf.usermodel.XSLFNotes;
@@ -20,24 +21,13 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
 
-/**
- * PPTX 解析器（Apache POI XMLSlideShow）：<b>按幻灯片编号</b>抽取标题 / 正文 / 表格 / 备注。
- *
- * <p>为什么备注也要抽？教师常在备注里写讲解要点、例题答案与课堂互动设计，
- * 这些恰恰是 AI 备课时最有价值的“教学意图”来源。</p>
- *
- * <p>注意 POI 的 {@code XMLSlideShow} 与 {@code InputStream} 都需要关闭：
- * 用 try-with-resources 同时包裹两者，否则底层 zip 流不会释放。</p>
- */
+/** PPTX 解析器（Apache POI）：逐页抽取标题、正文、表格与讲者备注，锚点为 Slide 页号。 */
 @Component
+@ConditionalOnRealKnowledgeRag
 public class PptxMaterialParser implements MaterialParser {
 
     private static final Logger log = LoggerFactory.getLogger(PptxMaterialParser.class);
-
     private static final Set<String> EXTENSIONS = Set.of("pptx");
-
-    /** 与 kb_chunk.section_title 列宽一致（VARCHAR(255)）。 */
-    private static final int MAX_SECTION_TITLE_LENGTH = 255;
 
     @Override
     public Set<String> supportedExtensions() {
@@ -59,7 +49,7 @@ public class PptxMaterialParser implements MaterialParser {
                 page++;
                 SlideTitle slideTitle = extractSlideTitle(slide);
                 if (docTitle == null && slideTitle.text() != null) {
-                    docTitle = TextNormalizer.truncate(slideTitle.text(), MAX_SECTION_TITLE_LENGTH);
+                    docTitle = TextNormalizer.truncate(slideTitle.text(), TextNormalizer.MAX_TITLE_LENGTH);
                 }
                 StringBuilder body = new StringBuilder();
                 if (slideTitle.text() != null) {
@@ -78,7 +68,7 @@ public class PptxMaterialParser implements MaterialParser {
                     segments.add(new ParsedSegment(
                             text,
                             SourceLocator.slide(page),
-                            TextNormalizer.truncate(slideTitle.text(), MAX_SECTION_TITLE_LENGTH)));
+                            TextNormalizer.truncate(slideTitle.text(), TextNormalizer.MAX_TITLE_LENGTH)));
                 }
             }
         } catch (MaterialParseException ex) {
@@ -138,15 +128,10 @@ public class PptxMaterialParser implements MaterialParser {
             }
             if (shape instanceof XSLFTable table) {
                 for (XSLFTableRow row : table.getRows()) {
-                    List<String> cells = new ArrayList<>();
-                    for (XSLFTableCell cell : row.getCells()) {
-                        String cellText = TextNormalizer.singleLine(cell.getText());
-                        if (!cellText.isEmpty()) {
-                            cells.add(cellText);
-                        }
-                    }
-                    if (!cells.isEmpty()) {
-                        sb.append(String.join(" | ", cells)).append('\n');
+                    String rowText = TextNormalizer.joinTableRow(
+                            row.getCells().stream().map(XSLFTableCell::getText).toList());
+                    if (!rowText.isEmpty()) {
+                        sb.append(rowText).append('\n');
                     }
                 }
             } else if (shape instanceof XSLFTextShape textShape) {

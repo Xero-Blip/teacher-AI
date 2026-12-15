@@ -1,5 +1,6 @@
 package com.teacherai.block2.service;
 
+import com.teacherai.block2.config.ConditionalOnRealKnowledgeRag;
 import com.teacherai.block2.config.KnowledgeProperties;
 import com.teacherai.block2.parser.ParsedDocument;
 import com.teacherai.block2.parser.ParsedSegment;
@@ -8,23 +9,9 @@ import org.springframework.stereotype.Component;
 import java.util.ArrayList;
 import java.util.List;
 
-/**
- * 滑动窗口切片器（Sliding Window Chunking）。
- *
- * <p>为什么不能按固定长度硬切？知识点一旦被切开，向量语义就被破坏，检索出来的“证据”
- * 会变成半句话，区块 3 拿去生成讲义必然错漏。因此这里做了三重保护：</p>
- *
- * <ol>
- *   <li><b>窗口大小 420 字</b>（任务书要求 300~500）；</li>
- *   <li><b>重叠 60 字</b>（任务书要求 50~80），保证跨窗口的句子至少在一侧完整出现；</li>
- *   <li><b>边界吸附</b>：切点优先吸附到句末标点（。！？；）或次级标点（，、换行），
- *       实在找不到才硬切，最大限度避免“半句证据”。</li>
- * </ol>
- *
- * <p>切片<b>严格继承</b>所在解析段落的 {@code sourceLocator} 与 {@code sectionTitle}，
- * 因此每一条 kb_chunk 都能回溯到“第 12 页”或“02:15-03:00”。</p>
- */
+/** 滑动窗口切片器：按 420 字窗口 / 60 字重叠与标点边界吸附切片，完整继承来源锚点。 */
 @Component
+@ConditionalOnRealKnowledgeRag
 public class SlidingWindowChunker {
 
     /** 句末标点：最优先的切点。 */
@@ -66,8 +53,8 @@ public class SlidingWindowChunker {
         List<ChunkDraft> drafts = new ArrayList<>();
         String text = segment.text() == null ? "" : segment.text();
         int maxChars = Math.max(50, properties.getChunkMaxChars());
-        int overlap = Math.max(0, Math.min(properties.getChunkOverlapChars(), maxChars / 2));
-        int minChars = Math.max(0, Math.min(properties.getChunkMinChars(), maxChars));
+        int overlap = Math.clamp(properties.getChunkOverlapChars(), 0, maxChars / 2);
+        int minChars = Math.clamp(properties.getChunkMinChars(), 0, maxChars);
 
         int length = text.length();
         if (length <= maxChars) {
