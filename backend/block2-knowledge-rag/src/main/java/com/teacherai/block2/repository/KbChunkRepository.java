@@ -11,12 +11,8 @@ import org.springframework.transaction.annotation.Transactional;
 
 import java.util.List;
 
-/**
- * kb_chunk 数据访问。
- */
+/** {@code kb_chunk} 数据访问接口（切片分页查询、项目向量加载与级联清理）。 */
 public interface KbChunkRepository extends JpaRepository<KbChunkEntity, String> {
-
-    List<KbChunkEntity> findByMaterialIdOrderByChunkIndexAsc(String materialId);
 
     List<KbChunkEntity> findByProjectId(String projectId);
 
@@ -30,9 +26,4 @@ public interface KbChunkRepository extends JpaRepository<KbChunkEntity, String> 
     @Modifying
     @Query("delete from KbChunkEntity c where c.materialId = :materialId")
     int deleteAllByMaterialId(@Param("materialId") String materialId);
-
-    @Transactional
-    @Modifying
-    @Query("delete from KbChunkEntity c where c.projectId = :projectId")
-    int deleteAllByProjectId(@Param("projectId") String projectId);
 }

@@ -2,6 +2,7 @@ package com.teacherai.contract.sandbox;
 
 import java.util.Map;
 
+/** 统一调试 SSE 推送事件 DTO（暂停行号、局部变量与 stdout）。 */
 public record DebugEventDTO(
         String sessionId,
         DebugEventType eventType,   // PAUSED, OUTPUT, COMPLETED, TIMEOUT, ERROR

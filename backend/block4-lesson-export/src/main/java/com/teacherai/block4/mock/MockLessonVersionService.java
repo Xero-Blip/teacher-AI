@@ -2,6 +2,7 @@ package com.teacherai.block4.mock;
 
 import com.teacherai.contract.common.BusinessException;
 import com.teacherai.contract.common.ErrorCode;
+import com.teacherai.contract.common.IdGenerator;
 import com.teacherai.contract.lesson.BlockType;
 import com.teacherai.contract.lesson.CodeBlockDTO;
 import com.teacherai.contract.lesson.CodePayloadDTO;
@@ -27,95 +28,46 @@ import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Comparator;
-import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
-import java.util.Set;
-import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 
 /**
- * 区块 4 Mock 实现：同时实现 LessonVersionService 与 LessonCodeQueryService，
- * 演示不可变版本快照（v1 -> v2）、40901 基准版本冲突拦截、HTML 预览渲染与导出下载。
+ * 区块 4 Mock 版本管理与导出核心服务：同时实现 {@link LessonVersionService} 与 {@link LessonCodeQueryService}。
+ *
+ * <p>核心能力拆分清晰：规则校验委托 {@link MockLessonValidator}，HTML 渲染委托 {@link MockLessonHtmlRenderer}，
+ * 本类聚焦不可变版本快照（v1 -> v2）、40901 基准版本乐观锁检测、块级无损补丁与导出产物管理。</p>
  */
 @Service
 @ConditionalOnProperty(name = "teacherai.mock.block4-lesson", havingValue = "true", matchIfMissing = true)
 public class MockLessonVersionService implements LessonVersionService, LessonCodeQueryService {
 
     private final TaskEventPublisher taskEventPublisher;
+    private final MockLessonValidator validator;
+    private final MockLessonHtmlRenderer htmlRenderer;
+
     private final ConcurrentHashMap<String, CopyOnWriteArrayList<LessonSnapshotDTO>> versionsByProject = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, LessonSnapshotDTO> versionById = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, ExportArtifact> exports = new ConcurrentHashMap<>();
 
-    public MockLessonVersionService(TaskEventPublisher taskEventPublisher) {
+    public MockLessonVersionService(TaskEventPublisher taskEventPublisher,
+                                    MockLessonValidator validator,
+                                    MockLessonHtmlRenderer htmlRenderer) {
         this.taskEventPublisher = taskEventPublisher;
+        this.validator = validator;
+        this.htmlRenderer = htmlRenderer;
     }
 
     @Override
     public ValidationResultDTO validateCandidate(LessonCandidateDTO candidate) {
-        List<String> errors = new ArrayList<>();
-        if (candidate == null) {
-            return ValidationResultDTO.fail(List.of("candidate 不能为空"));
-        }
-        if (candidate.title() == null || candidate.title().isBlank()) {
-            errors.add("课时标题不能为空");
-        }
-        if (candidate.blocks() == null || candidate.blocks().isEmpty()) {
-            errors.add("课时内容块列表不能为空");
-        } else {
-            Set<String> ids = new HashSet<>();
-            boolean hasKnowledge = false;
-            for (LessonBlockDTO b : candidate.blocks()) {
-                if (b.blockId() == null || b.blockId().isBlank()) {
-                    errors.add("存在空的 blockId");
-                } else if (!ids.add(b.blockId())) {
-                    errors.add("重复的 blockId: " + b.blockId());
-                }
-                if (b.blockType() == BlockType.KNOWLEDGE) {
-                    hasKnowledge = true;
-                }
-                if (b.blockType() == BlockType.CODE && (b.codePayload() == null
-                        || b.codePayload().sourceCode() == null || b.codePayload().sourceCode().isBlank())) {
-                    errors.add("CODE 块缺少源码: " + b.blockId());
-                }
-            }
-            if (!hasKnowledge) {
-                errors.add("至少需要包含一个 KNOWLEDGE 知识点块");
-            }
-        }
-        return errors.isEmpty() ? ValidationResultDTO.ok() : ValidationResultDTO.fail(errors);
+        return validator.validate(candidate);
     }
 
     @Override
     public synchronized VersionCommitResultDTO commitAndRenderHtml(String projectId, LessonCandidateDTO candidate, String commitNote) {
-        ValidationResultDTO validation = validateCandidate(candidate);
-        if (!validation.valid()) {
-            throw new BusinessException(ErrorCode.BAD_REQUEST, "课时校验不通过: " + String.join("; ", validation.errors()));
-        }
-        CopyOnWriteArrayList<LessonSnapshotDTO> list = ensureProjectSeed(projectId);
-        LessonSnapshotDTO latest = list.isEmpty() ? null : list.get(list.size() - 1);
-        int nextNo = latest == null ? 1 : latest.versionNo() + 1;
-        String lessonId = latest == null ? "lesson-" + projectId : latest.lessonId();
-        String parentId = latest == null ? null : latest.versionId();
-        String versionId = "ver-" + UUID.randomUUID().toString().replace("-", "").substring(0, 10);
-        Instant now = Instant.now();
-        String previewUrl = "/api/versions/" + versionId + "/preview";
-
-        LessonSnapshotDTO snapshot = new LessonSnapshotDTO(
-                versionId, projectId, lessonId, nextNo, parentId,
-                candidate.title(),
-                candidate.learningObjectives() == null ? List.of() : candidate.learningObjectives(),
-                candidate.blocks(),
-                previewUrl,
-                commitNote == null ? "提交新版本 v" + nextNo : commitNote,
-                now
-        );
-        list.add(snapshot);
-        versionById.put(versionId, snapshot);
-
-        return new VersionCommitResultDTO(versionId, lessonId, nextNo, parentId, previewUrl, snapshot.commitNote(), now);
+        return commitSnapshot(projectId, candidate, commitNote, null, null);
     }
 
     public List<LessonVersionSummaryDTO> listProjectVersions(String projectId) {
@@ -157,8 +109,18 @@ public class MockLessonVersionService implements LessonVersionService, LessonCod
                 String newMarkdown = req.mode() == PatchMode.MANUAL
                         ? req.instructionOrContent()
                         : b.markdownContent() + "\n\n> [AI 局部补丁优化] " + req.instructionOrContent();
+                // 完整保留互动课时扩展字段（sectionLabel / calloutType / exercisePayload / terms），避免局部修订丢失元数据
                 updatedBlocks.add(new LessonBlockDTO(
-                        b.blockId(), b.blockType(), b.title(), newMarkdown, b.codePayload(), b.citedChunkIds()
+                        b.blockId(),
+                        b.blockType(),
+                        b.title(),
+                        newMarkdown,
+                        b.codePayload(),
+                        b.citedChunkIds(),
+                        b.sectionLabel(),
+                        b.calloutType(),
+                        b.exercisePayload(),
+                        b.terms()
                 ));
             } else {
                 updatedBlocks.add(b);
@@ -171,51 +133,13 @@ public class MockLessonVersionService implements LessonVersionService, LessonCod
         LessonCandidateDTO nextCandidate = new LessonCandidateDTO(
                 base.title(), base.learningObjectives(), "大二计算机专业", 45, updatedBlocks
         );
-        return commitAndRenderHtml(base.projectId(), nextCandidate,
-                "局部修改块 [" + req.blockId() + "] (" + req.mode() + ")");
+        return commitSnapshot(base.projectId(), nextCandidate,
+                "局部修改块 [" + req.blockId() + "] (" + req.mode() + ")",
+                base.glossary(), base.qualityGate());
     }
 
     public String renderPreviewHtml(String versionId) {
-        LessonSnapshotDTO s = getVersion(versionId);
-        StringBuilder sb = new StringBuilder();
-        sb.append("<!DOCTYPE html><html lang='zh-CN'><head><meta charset='UTF-8'>")
-                .append("<title>").append(escapeHtml(s.title())).append("</title>")
-                .append("<style>body{font-family:system-ui,-apple-system,sans-serif;max-width:860px;margin:24px auto;padding:0 16px;color:#1f2937;line-height:1.7;}")
-                .append("header{border-bottom:2px solid #409eff;padding-bottom:12px;margin-bottom:20px;}")
-                .append(".meta{font-size:13px;color:#6b7280;}")
-                .append(".block{border:1px solid #e5e7eb;border-radius:8px;padding:16px;margin-bottom:16px;background:#fff;}")
-                .append(".tag{display:inline-block;padding:2px 8px;border-radius:4px;font-size:12px;background:#ecf5ff;color:#409eff;margin-right:8px;}")
-                .append("pre{background:#111827;color:#f3f4f6;padding:12px;border-radius:6px;overflow-x:auto;}")
-                .append(".cite{font-size:12px;color:#059669;margin-top:8px;}</style></head><body>");
-        sb.append("<header><h1>").append(escapeHtml(s.title())).append("</h1>")
-                .append("<div class='meta'>版本：v").append(s.versionNo())
-                .append(" ｜ 版本号 ID：").append(escapeHtml(s.versionId()))
-                .append(" ｜ 提交备注：").append(escapeHtml(s.commitNote())).append("</div></header>");
-
-        if (s.learningObjectives() != null && !s.learningObjectives().isEmpty()) {
-            sb.append("<section class='block'><h3>教学目标</h3><ul>");
-            for (String obj : s.learningObjectives()) {
-                sb.append("<li>").append(escapeHtml(obj)).append("</li>");
-            }
-            sb.append("</ul></section>");
-        }
-
-        for (LessonBlockDTO b : s.blocks()) {
-            sb.append("<section class='block'>")
-                    .append("<div><span class='tag'>").append(b.blockType()).append("</span>")
-                    .append("<code>").append(escapeHtml(b.blockId())).append("</code></div>")
-                    .append("<h2>").append(escapeHtml(b.title())).append("</h2>")
-                    .append("<p style='white-space:pre-wrap'>").append(escapeHtml(b.markdownContent())).append("</p>");
-            if (b.codePayload() != null && b.codePayload().sourceCode() != null) {
-                sb.append("<pre><code>").append(escapeHtml(b.codePayload().sourceCode())).append("</code></pre>");
-            }
-            if (b.citedChunkIds() != null && !b.citedChunkIds().isEmpty()) {
-                sb.append("<div class='cite'>证据引用：").append(escapeHtml(String.join(", ", b.citedChunkIds()))).append("</div>");
-            }
-            sb.append("</section>");
-        }
-        sb.append("</body></html>");
-        return sb.toString();
+        return htmlRenderer.render(getVersion(versionId));
     }
 
     public LessonExportResponse createExport(String versionId, ExportFormat format) {
@@ -223,13 +147,13 @@ public class MockLessonVersionService implements LessonVersionService, LessonCod
             throw new BusinessException(ErrorCode.UNSUPPORTED_EXPORT_FORMAT);
         }
         LessonSnapshotDTO snapshot = getVersion(versionId);
-        String exportId = "exp-" + UUID.randomUUID().toString().replace("-", "").substring(0, 10);
+        String exportId = IdGenerator.prefixed("exp-", 10);
         String taskId = taskEventPublisher.createTask(snapshot.projectId(), TaskType.EXPORT,
                 "开始导出 " + format + " 课件（v" + snapshot.versionNo() + "）");
 
         String fileName = "lesson-v" + snapshot.versionNo() + "." + format.name().toLowerCase();
         String content = format == ExportFormat.HTML
-                ? renderPreviewHtml(versionId)
+                ? htmlRenderer.render(snapshot)
                 : "[Mock " + format + " 导出占位文件]\n标题: " + snapshot.title()
                 + "\n版本: v" + snapshot.versionNo() + "\n说明: 区块 4 正式接入 Apache POI 后将输出真实 " + format + " 二进制文件。\n";
         String contentType = switch (format) {
@@ -268,6 +192,41 @@ public class MockLessonVersionService implements LessonVersionService, LessonCod
         return getCodeBlocks(versionId).stream()
                 .filter(cb -> cb.blockId().equals(blockId))
                 .findFirst();
+    }
+
+    private VersionCommitResultDTO commitSnapshot(String projectId,
+                                                  LessonCandidateDTO candidate,
+                                                  String commitNote,
+                                                  List<com.teacherai.contract.lesson.TermGlossDTO> glossary,
+                                                  List<com.teacherai.contract.lesson.QualityGateItemDTO> qualityGate) {
+        ValidationResultDTO validation = validator.validate(candidate);
+        if (!validation.valid()) {
+            throw new BusinessException(ErrorCode.BAD_REQUEST, "课时校验不通过: " + String.join("; ", validation.errors()));
+        }
+        CopyOnWriteArrayList<LessonSnapshotDTO> list = ensureProjectSeed(projectId);
+        LessonSnapshotDTO latest = list.isEmpty() ? null : list.get(list.size() - 1);
+        int nextNo = latest == null ? 1 : latest.versionNo() + 1;
+        String lessonId = latest == null ? "lesson-" + projectId : latest.lessonId();
+        String parentId = latest == null ? null : latest.versionId();
+        String versionId = IdGenerator.prefixed("ver-", 10);
+        Instant now = Instant.now();
+        String previewUrl = "/api/versions/" + versionId + "/preview";
+
+        LessonSnapshotDTO snapshot = new LessonSnapshotDTO(
+                versionId, projectId, lessonId, nextNo, parentId,
+                candidate.title(),
+                candidate.learningObjectives() == null ? List.of() : candidate.learningObjectives(),
+                candidate.blocks(),
+                previewUrl,
+                commitNote == null ? "提交新版本 v" + nextNo : commitNote,
+                now,
+                glossary,
+                qualityGate
+        );
+        list.add(snapshot);
+        versionById.put(versionId, snapshot);
+
+        return new VersionCommitResultDTO(versionId, lessonId, nextNo, parentId, previewUrl, snapshot.commitNote(), now);
     }
 
     private CopyOnWriteArrayList<LessonSnapshotDTO> ensureProjectSeed(String projectId) {
@@ -311,10 +270,6 @@ public class MockLessonVersionService implements LessonVersionService, LessonCod
         });
     }
 
-    private String escapeHtml(String text) {
-        if (text == null) return "";
-        return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;");
+    public record ExportArtifact(String fileName, String contentType, byte[] bytes) {
     }
-
-    public record ExportArtifact(String fileName, String contentType, byte[] bytes) {}
 }

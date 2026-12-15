@@ -23,7 +23,8 @@ import org.springframework.web.bind.annotation.RestController;
 import java.util.List;
 
 /**
- * 区块 4 Mock REST 控制器：供 Swagger 聚合展示与前端 Tab 3 联调（版本列表/预览/409 冲突/导出下载）。
+ * 区块 4 Mock REST 控制器（薄入口层）：负责路由分发与项目归属校验，
+ * 具体快照版本控制、校验与 HTML 渲染由 {@link MockLessonVersionService} 协同完成。
  */
 @RestController
 @RequestMapping("/api")
@@ -47,7 +48,9 @@ public class MockLessonController {
 
     @GetMapping("/versions/{versionId}")
     public ApiResponse<LessonSnapshotDTO> getVersion(@PathVariable String versionId) {
-        return ApiResponse.ok(lessonService.getVersion(versionId));
+        LessonSnapshotDTO snapshot = lessonService.getVersion(versionId);
+        projectOwnershipChecker.requireOwnedProject(snapshot.projectId());
+        return ApiResponse.ok(snapshot);
     }
 
     @GetMapping(value = "/versions/{versionId}/preview", produces = MediaType.TEXT_HTML_VALUE)
@@ -61,6 +64,9 @@ public class MockLessonController {
     public ApiResponse<VersionCommitResultDTO> patchVersion(
             @PathVariable String versionId,
             @Valid @RequestBody LessonPatchRequest req) {
+        String targetVersionId = req.baseVersionId() != null ? req.baseVersionId() : versionId;
+        LessonSnapshotDTO base = lessonService.getVersion(targetVersionId);
+        projectOwnershipChecker.requireOwnedProject(base.projectId());
         return ApiResponse.ok(lessonService.applyPatch(versionId, req));
     }
 
@@ -68,6 +74,8 @@ public class MockLessonController {
     public ApiResponse<LessonExportResponse> exportVersion(
             @PathVariable String versionId,
             @Valid @RequestBody LessonExportRequest req) {
+        LessonSnapshotDTO snapshot = lessonService.getVersion(versionId);
+        projectOwnershipChecker.requireOwnedProject(snapshot.projectId());
         return ApiResponse.ok(lessonService.createExport(versionId, req.format()));
     }
 

@@ -1,5 +1,6 @@
 package com.teacherai.block2.parser;
 
+import com.teacherai.block2.config.ConditionalOnRealKnowledgeRag;
 import org.springframework.stereotype.Component;
 
 import java.nio.ByteBuffer;
@@ -13,16 +14,9 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
 
-/**
- * 纯文本 / Markdown / 源码文件解析器。
- *
- * <p>教师上传的“实验指导”经常就是 .md 或 .py/.java 源码，这类资料没有页的概念，
- * 因此以 <b>行号区间</b>（如 “第 61-120 行”）作为证据锚点，仍可精确定位。</p>
- *
- * <p>编码兜底：先按严格 UTF-8 解码，抛 {@link CharacterCodingException} 时回退 GB18030
- * （Windows 中文环境下 GBK/GB18030 编码的 txt 极常见，直接按 UTF-8 读会得到乱码）。</p>
- */
+/** 纯文本 / Markdown / 源码解析器：按 60 行分段并保留 L.起-止 锚点，UTF-8 解码失败自动回退 GB18030。 */
 @Component
+@ConditionalOnRealKnowledgeRag
 public class TextMaterialParser implements MaterialParser {
 
     /** 单个解析段落覆盖的行数。 */

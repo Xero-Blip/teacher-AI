@@ -1,5 +1,6 @@
 package com.teacherai.contract.model;
 
+/** 约束模型输出结构化 JSON 的提示词请求 DTO。 */
 public record StructuredPrompt(
         String projectId,
         String scene,

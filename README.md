@@ -15,8 +15,8 @@ teacher-AI/
 │   └── app-bootstrap/         # 唯一启动入口，聚合全部 block 与 OpenAPI 文档
 ├── docs/                      # 开发文档
 │   ├── tasks/                 # 01~05 分区块任务书
-│   ├── architecture/          # 架构设计
-│   └── sql/                   # 分模块建表脚本（01_sys.sql 已就绪）
+│   ├── architecture/          # 后端架构全景图与 5 分钟代码讲解指南（backend-architecture.md）
+│   └── sql/                   # 分模块建表脚本（01_sys.sql、02_kb.sql 已就绪）
 └── storage/                   # 本地文件与临时音频存储（运行时自动创建，不入库）
 ```
 

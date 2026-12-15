@@ -1,5 +1,6 @@
 package com.teacherai.block2.parser;
 
+import com.teacherai.block2.config.ConditionalOnRealKnowledgeRag;
 import com.teacherai.contract.model.FrameSummaryDTO;
 import com.teacherai.contract.model.ModelAdapterClient;
 import com.teacherai.contract.model.TranscriptResultDTO;
@@ -13,16 +14,9 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
 
-/**
- * 音视频解析器：调用区块 1 的 {@link ModelAdapterClient#transcribeAudio} 与
- * {@link ModelAdapterClient#analyzeKeyframes} 完成多模态适配，证据锚点为 <b>时间段</b>
- * （如 {@code 00:01:20-00:02:05}）。
- *
- * <p>关键设计：本模块<b>绝不直接发起外部大模型 HTTP 请求</b>（红线：统一走区块 1 的适配中台）。
- * 因此这里只依赖契约接口，开发期区块 1 的 Mock 会返回确定性的转写文本与关键帧描述，
- * 让音视频链路在完全离线、零 API 费用的条件下也能跑通。</p>
- */
+/** 音视频解析器：通过区块 1 ModelAdapterClient 完成 ASR 转写与视频关键帧理解，锚点为时间段。 */
 @Component
+@ConditionalOnRealKnowledgeRag
 public class MediaMaterialParser implements MaterialParser {
 
     private static final Logger log = LoggerFactory.getLogger(MediaMaterialParser.class);

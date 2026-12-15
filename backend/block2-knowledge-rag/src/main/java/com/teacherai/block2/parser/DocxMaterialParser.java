@@ -1,5 +1,6 @@
 package com.teacherai.block2.parser;
 
+import com.teacherai.block2.config.ConditionalOnRealKnowledgeRag;
 import org.apache.poi.xwpf.usermodel.IBodyElement;
 import org.apache.poi.xwpf.usermodel.XWPFDocument;
 import org.apache.poi.xwpf.usermodel.XWPFParagraph;
@@ -17,35 +18,15 @@ import java.util.Set;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
-/**
- * DOCX 解析器（Apache POI XWPFDocument）：按段落与标题层级抽取正文。
- *
- * <p>DOCX 是流式文档，本身没有稳定“页”的概念（分页由排版决定），
- * 所以证据锚点采用 <b>“第 X 段”</b>（连续段落合并时用 <b>“第 X-Y 段”</b>）
- * 并附带 <b>所属章节标题</b>，同样能让教师一眼定位到原文。</p>
- *
- * <p>为什么要合并连续段落？DOCX 的一行正文往往只有几十字，如果一段一片，
- * 会切出大量 50~120 字的碎屑切片，既破坏语义又拉低检索精度。
- * 因此这里把同章节的连续段落累加到约 350 字再输出，
- * 交给下游滑动窗口切片器时正好落在任务书要求的 300~500 字窗口内。</p>
- *
- * <p>标题层级识别：优先读段落样式名（{@code Heading 1} / {@code 标题 1}），
- * 兼容 Word 中文版把样式 ID 存成纯数字 {@code "1"} 的情况。</p>
- */
+/** DOCX 解析器（Apache POI）：按章节与段落聚合抽取正文与表格，锚点为 ¶段号 / Tbl.表号。 */
 @Component
+@ConditionalOnRealKnowledgeRag
 public class DocxMaterialParser implements MaterialParser {
 
     private static final Set<String> EXTENSIONS = Set.of("docx");
-
-    private static final Pattern HEADING_PATTERN =
-            Pattern.compile("^(?:heading|标题)\\s*([1-6])$", Pattern.CASE_INSENSITIVE);
+    private static final Pattern HEADING_PATTERN = Pattern.compile("^(?:heading|标题)\\s*([1-6])$", Pattern.CASE_INSENSITIVE);
     private static final Pattern NUMERIC_STYLE_PATTERN = Pattern.compile("^([1-6])$");
-
-    /** 连续段落累积到该字数就输出一个解析段落。 */
     private static final int PARAGRAPH_PACK_TARGET_CHARS = 350;
-
-    /** 与 kb_chunk.section_title 列宽一致（VARCHAR(255)）。 */
-    private static final int MAX_SECTION_TITLE_LENGTH = 255;
 
     @Override
     public Set<String> supportedExtensions() {
@@ -78,11 +59,9 @@ public class DocxMaterialParser implements MaterialParser {
                         if (flush(segments, buffer, bufferStartParagraph, bufferEndParagraph, bufferSection)) {
                             buffer = new StringBuilder();
                         }
-                        // kb_chunk.section_title 是 VARCHAR(255)，章节标题在源头就截断
-                        currentSection = TextNormalizer.truncate(
-                                TextNormalizer.singleLine(text), MAX_SECTION_TITLE_LENGTH);
+                        currentSection = TextNormalizer.truncate(text, TextNormalizer.MAX_TITLE_LENGTH);
                         if (docTitle == null) {
-                            docTitle = TextNormalizer.truncate(currentSection, 255);
+                            docTitle = currentSection;
                         }
                     }
                     if (text.isEmpty()) {
@@ -158,15 +137,10 @@ public class DocxMaterialParser implements MaterialParser {
     private String extractTableText(XWPFTable table) {
         StringBuilder sb = new StringBuilder();
         for (XWPFTableRow row : table.getRows()) {
-            List<String> cells = new ArrayList<>();
-            for (XWPFTableCell cell : row.getTableCells()) {
-                String cellText = TextNormalizer.singleLine(cell.getText());
-                if (!cellText.isEmpty()) {
-                    cells.add(cellText);
-                }
-            }
-            if (!cells.isEmpty()) {
-                sb.append(String.join(" | ", cells)).append('\n');
+            String rowText = TextNormalizer.joinTableRow(
+                    row.getTableCells().stream().map(XWPFTableCell::getText).toList());
+            if (!rowText.isEmpty()) {
+                sb.append(rowText).append('\n');
             }
         }
         return TextNormalizer.normalize(sb.toString());
