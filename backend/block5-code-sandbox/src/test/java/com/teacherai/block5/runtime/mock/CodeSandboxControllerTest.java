@@ -333,7 +333,7 @@ class CodeSandboxControllerTest {
     void wordBoundaryMatching() {
         MockCodeSandboxController controller = controllerWith();
         String[] normal = {
-                "x = 1\nwhile 10 > x:\n    pass\n",
+                "x = 1\nwhile 10 > x:\n    x += 1\n",
                 "praise = 1\nprint(praise)\n",
                 "x = 1/0.5\nprint(x)\n",
                 "def is_open():\n    pass\n"
@@ -349,6 +349,96 @@ class CodeSandboxControllerTest {
         List<DebugEventDTO> divEv = stepToEnd(controller, div);
         assertThat(divEv.get(divEv.size() - 1).eventType()).isEqualTo(DebugEventType.ERROR);
     }
+
+    @Test
+    @DisplayName("复审③：恒真循环（含浮点/十六进制）必须熔断 TIMEOUT")
+    void truthyWhileLoopTimesOut() {
+        MockCodeSandboxController controller = controllerWith();
+        String[] infinite = {
+                "while 1.0:\n    pass\n",
+                "while True:\n    pass\n",
+                "while 0x1:\n    pass\n",
+                "while 1:\n    pass\n"
+        };
+        for (String src : infinite) {
+            String sid = newSession(controller, new CreateCodeSessionRequest(null, null, src, "python"));
+            List<DebugEventDTO> ev = stepToEnd(controller, sid);
+            assertThat(ev.get(ev.size() - 1).eventType())
+                    .as("源码应判定为死循环: %s", src)
+                    .isEqualTo(DebugEventType.TIMEOUT);
+        }
+        // 有限循环：条件非恒真字面量，不得熔断
+        String finite = newSession(controller,
+                new CreateCodeSessionRequest(null, null, "x = 1\nwhile 10 > x:\n    x += 1\n", "python"));
+        assertThat(stepToEnd(controller, finite))
+                .noneMatch(e -> e.eventType() == DebugEventType.TIMEOUT);
+    }
+
+    @Test
+    @DisplayName("复审②：除零需数值化判断——1/0.0 判 ERROR，8 / 0x2 正常")
+    void divisionByZeroDetection() {
+        MockCodeSandboxController controller = controllerWith();
+        List<DebugEventDTO> zeroFloat = stepToEnd(controller, newSession(controller,
+                new CreateCodeSessionRequest(null, null, "print(1/0.0)\n", "python")));
+        assertThat(zeroFloat.get(zeroFloat.size() - 1).eventType()).isEqualTo(DebugEventType.ERROR);
+
+        List<DebugEventDTO> hexTwo = stepToEnd(controller, newSession(controller,
+                new CreateCodeSessionRequest(null, null, "print(8 / 0x2)\n", "python")));
+        assertThat(hexTwo).noneMatch(e -> e.eventType() == DebugEventType.ERROR);
+
+        List<DebugEventDTO> hexZero = stepToEnd(controller, newSession(controller,
+                new CreateCodeSessionRequest(null, null, "print(8 / 0x0)\n", "python")));
+        assertThat(hexZero.get(hexZero.size() - 1).eventType()).isEqualTo(DebugEventType.ERROR);
+    }
+
+    @Test
+    @DisplayName("复审①：反斜杠续行字符串不得导致会话创建失败，且行号不错位")
+    void lineContinuationStringSupported() {
+        MockCodeSandboxController controller = controllerWith();
+        String src = "print(\"ab\\\ncd\")";
+        String sid = newSession(controller, new CreateCodeSessionRequest(null, null, src, "python"));
+        List<DebugEventDTO> events = stepToEnd(controller, sid);
+        assertThat(events).isNotEmpty();
+        assertThat(events).noneMatch(e -> e.eventType() == DebugEventType.ERROR);
+        assertThat(events.get(events.size() - 1).stdoutDelta()).contains("abcd");
+        // 续行后仍按原文物理行号暂停（两行代码）
+        assertThat(events.stream().map(DebugEventDTO::currentLine).filter(java.util.Objects::nonNull)
+                .max(Integer::compareTo)).hasValue(2);
+    }
+
+    @Test
+    @DisplayName("复审③：复合赋值与加法需保留操作数类型")
+    void typedOperandsPreserved() {
+        MockCodeSandboxController controller = controllerWith();
+
+        List<DebugEventDTO> strConcat = stepToEnd(controller, newSession(controller,
+                new CreateCodeSessionRequest(null, null,
+                        "s = \"a\"\ns += \"b\"\nprint(s)\n", "python")));
+        assertThat(strConcat.get(strConcat.size() - 1).stdoutDelta()).contains("ab");
+
+        List<DebugEventDTO> strVars = stepToEnd(controller, newSession(controller,
+                new CreateCodeSessionRequest(null, null,
+                        "s = \"12\"\nt = \"3\"\ns += t\nprint(s)\n", "python")));
+        assertThat(strVars.get(strVars.size() - 1).stdoutDelta()).contains("123");
+
+        List<DebugEventDTO> listConcat = stepToEnd(controller, newSession(controller,
+                new CreateCodeSessionRequest(null, null, "print([1] + [2])\n", "python")));
+        assertThat(listConcat.get(listConcat.size() - 1).stdoutDelta()).contains("[1, 2]");
+
+        List<DebugEventDTO> lenSum = stepToEnd(controller, newSession(controller,
+                new CreateCodeSessionRequest(null, null, "print(len([1,2]) + 1)\n", "python")));
+        assertThat(lenSum.get(lenSum.size() - 1).stdoutDelta()).contains("3");
+    }
+
+    @Test
+    @DisplayName("复审③：字符串转义 \\n 输出为真实换行")
+    void escapeSequenceRendered() {
+        MockCodeSandboxController controller = controllerWith();
+        List<DebugEventDTO> events = stepToEnd(controller, newSession(controller,
+                new CreateCodeSessionRequest(null, null, "print(\"a\\nb\")\n", "python")));
+        assertThat(events.get(events.size() - 1).stdoutDelta()).contains("a\nb");
+    }
+
 
     @Test
     @DisplayName("复审②：括号算术、字符串拼接、多参数 f-string 输出正确")

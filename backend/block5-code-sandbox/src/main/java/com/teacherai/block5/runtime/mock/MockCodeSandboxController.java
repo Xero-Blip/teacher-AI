@@ -37,6 +37,7 @@ import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.function.IntPredicate;
+import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /**
@@ -71,12 +72,23 @@ public class MockCodeSandboxController {
             "执行超过 5 秒超时阈值（可能存在死循环，例如链表指针形成了环），沙箱已安全中止。";
     private static final String ERROR_MESSAGE =
             "代码包含被禁止的操作或发生运行错误（如 import os / 文件 IO），已按安全策略中止。";
-    /** 死循环判定：词边界正则，避免 while 10 误中 while 1。 */
-    private static final Pattern INFINITE_LOOP = Pattern.compile(
-            "\\bwhile\\s+(?:true|1)\\s*:|\\biter\\s*\\(\\s*int\\s*,\\s*1\\s*\\)", Pattern.CASE_INSENSITIVE);
-    /** 运行错误判定：词边界正则，避免 praise 误中 raise、1/0.5 误中 1/0、is_open 误中 open。 */
-    private static final Pattern RUNTIME_ERROR = Pattern.compile(
-            "\\braise\\b|\\bZeroDivisionError\\b|\\bopen\\s*\\(|/\\s*0(?![.\\d])", Pattern.CASE_INSENSITIVE);
+    /** 死循环判定：词边界 + 条件数值化，覆盖 while True / while 1 / while 1.0 / while 0x1。 */
+    private static final Pattern WHILE_LOOP = Pattern.compile(
+            "\\bwhile\\s+([^:\\n]+):", Pattern.CASE_INSENSITIVE);
+    /** 恒真条件字面量。 */
+    private static final Pattern TRUTHY_LITERAL = Pattern.compile(
+            "^(?:true|1|1\\.0+|0x1|0b1|0o1)$", Pattern.CASE_INSENSITIVE);
+    /** iter(int, 1) 无限迭代器。 */
+    private static final Pattern INFINITE_ITER = Pattern.compile(
+            "\\biter\\s*\\(\\s*int\\s*,\\s*1\\s*\\)", Pattern.CASE_INSENSITIVE);
+    /** 显式抛错。 */
+    private static final Pattern EXPLICIT_RAISE = Pattern.compile(
+            "\\braise\\b|\\bZeroDivisionError\\b", Pattern.CASE_INSENSITIVE);
+    /** 文件 IO。 */
+    private static final Pattern FILE_IO = Pattern.compile("\\bopen\\s*\\(", Pattern.CASE_INSENSITIVE);
+    /** 除零：捕获分母字面量后再数值化判断，避免 0x2 误判、0.0 漏判。 */
+    private static final Pattern DIVISION = Pattern.compile(
+            "/\\s*(-?(?:0[xX][0-9a-fA-F]+|0[bB][01]+|0[oO][0-7]+|\\d+(?:\\.\\d*)?|\\.\\d+))");
 
     private final LessonCodeQueryService lessonCodeQueryService;
     private final ConcurrentHashMap<String, MockDebugSession> sessions = new ConcurrentHashMap<>();
@@ -264,11 +276,49 @@ public class MockCodeSandboxController {
     }
 
     private static boolean looksLikeInfiniteLoop(String codeOnlySource) {
-        return INFINITE_LOOP.matcher(codeOnlySource).find();
+        if (INFINITE_ITER.matcher(codeOnlySource).find()) {
+            return true;
+        }
+        Matcher matcher = WHILE_LOOP.matcher(codeOnlySource);
+        while (matcher.find()) {
+            String condition = matcher.group(1).strip();
+            if (TRUTHY_LITERAL.matcher(condition).matches()) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static boolean looksLikeRuntimeError(String codeOnlySource) {
-        return RUNTIME_ERROR.matcher(codeOnlySource).find();
+        if (EXPLICIT_RAISE.matcher(codeOnlySource).find() || FILE_IO.matcher(codeOnlySource).find()) {
+            return true;
+        }
+        Matcher matcher = DIVISION.matcher(codeOnlySource);
+        while (matcher.find()) {
+            if (isZeroLiteral(matcher.group(1))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** 数值化判断分母是否为 0，兼容 0 / 0.0 / 0x0 / 0b0 / 0o0。 */
+    private static boolean isZeroLiteral(String literal) {
+        String text = literal.strip();
+        try {
+            if (text.startsWith("0x") || text.startsWith("0X")) {
+                return Long.parseLong(text.substring(2), 16) == 0;
+            }
+            if (text.startsWith("0b") || text.startsWith("0B")) {
+                return Long.parseLong(text.substring(2), 2) == 0;
+            }
+            if (text.startsWith("0o") || text.startsWith("0O")) {
+                return Long.parseLong(text.substring(2), 8) == 0;
+            }
+            return Double.parseDouble(text) == 0;
+        } catch (NumberFormatException ex) {
+            return false;
+        }
     }
 
     private static final class MockDebugSession {
