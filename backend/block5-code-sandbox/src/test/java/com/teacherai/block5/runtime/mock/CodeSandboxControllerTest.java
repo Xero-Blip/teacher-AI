@@ -478,6 +478,130 @@ class CodeSandboxControllerTest {
         assertThat(done.locals()).containsEntry("x", "9");
     }
 
+    @Test
+    @DisplayName("后续加固①：f-string 内可执行表达式不得绕过安全预检与熔断，且不误伤字面量")
+    void fstringExpressionsCheckedBySecurityAndGuards() {
+        MockCodeSandboxController controller = controllerWith();
+
+        String[] blocked = {
+                "print(f\"{__import__('os').getcwd()}\")",
+                "print(f\"{eval('1+1')}\")",
+                "print(f\"\"\"{__import__('os').getcwd()}\"\"\")",
+                "print(f\"{f'{eval(1)}'}\")"
+        };
+        for (String src : blocked) {
+            assertThatThrownBy(() -> controller.createSession(
+                    new CreateCodeSessionRequest(null, null, src, "python")))
+                    .as("f-string 表达式应被安全黑名单拦截: %s", src)
+                    .isInstanceOf(BusinessException.class)
+                    .extracting(ex -> ((BusinessException) ex).getErrorCode())
+                    .isEqualTo(ErrorCode.SANDBOX_SECURITY_BLOCKED);
+        }
+
+        List<DebugEventDTO> fOpen = stepToEnd(controller, newSession(controller,
+                new CreateCodeSessionRequest(null, null, "print(f\"{open('/etc/passwd').read()}\")", "python")));
+        assertThat(fOpen.get(fOpen.size() - 1).eventType()).isEqualTo(DebugEventType.ERROR);
+
+        List<DebugEventDTO> fDiv0 = stepToEnd(controller, newSession(controller,
+                new CreateCodeSessionRequest(null, null, "print(f\"{1 / 0}\")", "python")));
+        assertThat(fDiv0.get(fDiv0.size() - 1).eventType()).isEqualTo(DebugEventType.ERROR);
+
+        // 字面量部分、转义双花括号与嵌套字符串仍安全放行
+        List<DebugEventDTO> safeLoopText = stepToEnd(controller, newSession(controller,
+                new CreateCodeSessionRequest(null, null, "x = 1\nprint(f\"while True: {x}\")", "python")));
+        assertThat(safeLoopText.get(safeLoopText.size() - 1).eventType()).isEqualTo(DebugEventType.COMPLETED);
+        assertThat(safeLoopText.get(safeLoopText.size() - 1).stdoutDelta()).contains("while True: 1");
+
+        List<DebugEventDTO> escapedBraces = stepToEnd(controller, newSession(controller,
+                new CreateCodeSessionRequest(null, null, "print(f\"{{eval('1')}}\")", "python")));
+        assertThat(escapedBraces.get(escapedBraces.size() - 1).eventType()).isEqualTo(DebugEventType.COMPLETED);
+        assertThat(escapedBraces.get(escapedBraces.size() - 1).stdoutDelta()).contains("{eval('1')}");
+
+        List<DebugEventDTO> nestedStr = stepToEnd(controller, newSession(controller,
+                new CreateCodeSessionRequest(null, null, "print(f\"{'import os'}\")", "python")));
+        assertThat(nestedStr.get(nestedStr.size() - 1).eventType()).isEqualTo(DebugEventType.COMPLETED);
+        assertThat(nestedStr.get(nestedStr.size() - 1).stdoutDelta()).contains("import os");
+    }
+
+    @Test
+    @DisplayName("后续加固②：注释尾反斜杠不误判续行，代码续行带尾空格正常求值")
+    void commentTrailingBackslashNotContinuation() {
+        MockCodeSandboxController controller = controllerWith();
+
+        List<DebugEventDTO> commentBs = stepToEnd(controller, newSession(controller,
+                new CreateCodeSessionRequest(null, null,
+                        "x = 1 # note \\\ny = 2\nprint(x, y)\n", "python")));
+        DebugEventDTO done = commentBs.get(commentBs.size() - 1);
+        assertThat(done.eventType()).isEqualTo(DebugEventType.COMPLETED);
+        assertThat(done.locals()).containsEntry("x", "1").containsEntry("y", "2");
+        assertThat(done.stdoutDelta()).contains("1 2");
+
+        List<DebugEventDTO> codeCont = stepToEnd(controller, newSession(controller,
+                new CreateCodeSessionRequest(null, null,
+                        "x = 1 + \\   \n    2\nprint(x)\n", "python")));
+        DebugEventDTO contDone = codeCont.get(codeCont.size() - 1);
+        assertThat(contDone.locals()).containsEntry("x", "3");
+        assertThat(contDone.stdoutDelta()).contains("3");
+    }
+
+    @Test
+    @DisplayName("后续加固③：复合除零 /= 0、负十六进制除零与括号恒真循环熔断")
+    void compoundDivZeroAndParenthesizedTruthyLoop() {
+        MockCodeSandboxController controller = controllerWith();
+
+        List<DebugEventDTO> compoundDiv0 = stepToEnd(controller, newSession(controller,
+                new CreateCodeSessionRequest(null, null, "x = 10\nx /= 0\nprint(x)\n", "python")));
+        assertThat(compoundDiv0.get(compoundDiv0.size() - 1).eventType()).isEqualTo(DebugEventType.ERROR);
+
+        List<DebugEventDTO> negHexZero = stepToEnd(controller, newSession(controller,
+                new CreateCodeSessionRequest(null, null, "x = 1 / -0x0\nprint(x)\n", "python")));
+        assertThat(negHexZero.get(negHexZero.size() - 1).eventType()).isEqualTo(DebugEventType.ERROR);
+
+        List<DebugEventDTO> parenLoop = stepToEnd(controller, newSession(controller,
+                new CreateCodeSessionRequest(null, null, "while (True):\n    pass\n", "python")));
+        assertThat(parenLoop.get(parenLoop.size() - 1).eventType()).isEqualTo(DebugEventType.TIMEOUT);
+
+        List<DebugEventDTO> dotFloatLoop = stepToEnd(controller, newSession(controller,
+                new CreateCodeSessionRequest(null, null, "while 1.:\n    pass\n", "python")));
+        assertThat(dotFloatLoop.get(dotFloatLoop.size() - 1).eventType()).isEqualTo(DebugEventType.TIMEOUT);
+
+        List<DebugEventDTO> finiteParen = stepToEnd(controller, newSession(controller,
+                new CreateCodeSessionRequest(null, null, "x = 1\nwhile (x < 3):\n    x += 1\n", "python")));
+        assertThat(finiteParen).noneMatch(e -> e.eventType() == DebugEventType.TIMEOUT);
+
+        List<DebugEventDTO> formatPercent = stepToEnd(controller, newSession(controller,
+                new CreateCodeSessionRequest(null, null, "print(\"%d\" % 0)\n", "python")));
+        assertThat(formatPercent).noneMatch(e -> e.eventType() == DebugEventType.ERROR);
+    }
+
+    @Test
+    @DisplayName("后续加固④：f-string 拼接/赋值/转义、元组拼接保留括号、不兼容加法回退原式")
+    void fstringConcatAssignAndTypeSafety() {
+        MockCodeSandboxController controller = controllerWith();
+
+        List<DebugEventDTO> fConcat = stepToEnd(controller, newSession(controller,
+                new CreateCodeSessionRequest(null, null, "x = 1\nprint(f\"x={x}\" + \"!\")\n", "python")));
+        assertThat(fConcat.get(fConcat.size() - 1).stdoutDelta()).contains("x=1!");
+
+        List<DebugEventDTO> fAssign = stepToEnd(controller, newSession(controller,
+                new CreateCodeSessionRequest(null, null, "x = 1\ns = f\"x={x}\"\nprint(s)\n", "python")));
+        DebugEventDTO fAssignDone = fAssign.get(fAssign.size() - 1);
+        assertThat(fAssignDone.locals()).containsEntry("s", "x=1");
+        assertThat(fAssignDone.stdoutDelta()).contains("x=1");
+
+        List<DebugEventDTO> fEscape = stepToEnd(controller, newSession(controller,
+                new CreateCodeSessionRequest(null, null, "x = 1\nprint(f\"a\\n{x}\")\n", "python")));
+        assertThat(fEscape.get(fEscape.size() - 1).stdoutDelta()).contains("a\n1");
+
+        List<DebugEventDTO> tupleAdd = stepToEnd(controller, newSession(controller,
+                new CreateCodeSessionRequest(null, null, "a = (1, 2)\nb = (3, 4)\nprint(a + b)\n", "python")));
+        assertThat(tupleAdd.get(tupleAdd.size() - 1).stdoutDelta()).contains("(1, 2, 3, 4)");
+
+        List<DebugEventDTO> mismatchAdd = stepToEnd(controller, newSession(controller,
+                new CreateCodeSessionRequest(null, null, "print(\"a\" + 1)\n", "python")));
+        assertThat(mismatchAdd.get(mismatchAdd.size() - 1).stdoutDelta()).contains("a + 1").doesNotContain("a1");
+    }
+
 
     private static DebugEventDTO lastEvent(MockCodeSandboxController controller, String sessionId) {
         List<DebugEventDTO> events = controller.eventHistory(sessionId);

@@ -1,7 +1,10 @@
 package com.teacherai.block5.runtime.mock;
 
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Deque;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -104,9 +107,10 @@ record MockDebugTrace(List<Frame> frames, Map<String, String> finalLocals, Strin
      * 合并为一条逻辑语句，输出归到该逻辑语句末尾。</p>
      */
     private static MockDebugTrace generic(String source) {
-        String normalized = source == null ? "" : source.replace("\r\n", "\n");
+        String normalized = source == null ? "" : source.replace("\r\n", "\n").replace('\r', '\n');
+        MaskScan scan = scanSource(normalized);
         List<String> rawLines = Arrays.asList(normalized.split("\\R", -1));
-        List<String> maskedLines = Arrays.asList(maskSource(normalized).split("\\R", -1));
+        List<String> maskedLines = Arrays.asList(scan.masked().split("\\R", -1));
         List<Frame> frames = new ArrayList<>();
         Map<String, String> vars = new LinkedHashMap<>();
         Map<String, Kind> kinds = new LinkedHashMap<>();
@@ -123,9 +127,11 @@ record MockDebugTrace(List<Frame> frames, Map<String, String> finalLocals, Strin
             // 暂停点快照：当前行执行前的可见局部变量与已产生的输出
             frames.add(new Frame(index + 1, new LinkedHashMap<>(vars), pending.toString()));
             pending.setLength(0);
-            if (endsWithContinuation(raw)) {
-                logicalRaw.append(dropTrailingBackslash(raw));
-                logicalMasked.append(dropTrailingPlaceholder(masked));
+            Integer cut = scan.continuationCuts().get(index);
+            if (cut != null) {
+                int safeCut = Math.min(cut, Math.min(raw.length(), masked.length()));
+                logicalRaw.append(raw, 0, safeCut);
+                logicalMasked.append(masked, 0, safeCut);
             } else {
                 logicalRaw.append(raw);
                 logicalMasked.append(masked);
@@ -133,6 +139,9 @@ record MockDebugTrace(List<Frame> frames, Map<String, String> finalLocals, Strin
                 logicalRaw.setLength(0);
                 logicalMasked.setLength(0);
             }
+        }
+        if (logicalMasked.length() > 0) {
+            applyStatement(logicalRaw.toString(), logicalMasked.toString(), vars, kinds, pending);
         }
         Map<String, String> finals = new LinkedHashMap<>(vars);
         return new MockDebugTrace(frames, finals, pending.toString());
@@ -170,130 +179,252 @@ record MockDebugTrace(List<Frame> frames, Map<String, String> finalLocals, Strin
         }
     }
 
-    private static boolean endsWithContinuation(String raw) {
-        if (raw == null) {
-            return false;
-        }
-        String stripped = raw.stripTrailing();
-        return stripped.endsWith("\\");
-    }
-
-    /** 去掉行尾续行反斜杠（保留其余字符，长度减一）。 */
-    private static String dropTrailingBackslash(String raw) {
-        int end = raw.stripTrailing().length() - 1;
-        return end <= 0 ? "" : raw.substring(0, end);
-    }
-
-    /** 去掉屏蔽文本中代表续行反斜杠的占位符。 */
-    private static String dropTrailingPlaceholder(String masked) {
-        return masked.isEmpty() ? "" : masked.substring(0, masked.length() - 1);
-    }
-
     private static String safeSub(String text, int start, int end) {
         int from = Math.max(0, Math.min(start, text.length()));
         int to = Math.max(from, Math.min(end, text.length()));
         return text.substring(from, to);
     }
 
+    /** 词法扫描结果：与原文逐字符等长的掩码文本 + 真实反斜杠续行（排除注释内反斜杠）的截断列号。 */
+    private record MaskScan(String masked, Map<Integer, Integer> continuationCuts) {
+    }
+
+    /** 词法扫描用的字符串上下文栈帧，支持跨行三引号、嵌套引号及 f-string {@code {...}} 表达式透传。 */
+    private static final class StringCtx {
+        final char quote;
+        final boolean triple;
+        final boolean fstring;
+        int exprDepth;
+
+        StringCtx(char quote, boolean triple, boolean fstring) {
+            this.quote = quote;
+            this.triple = triple;
+            this.fstring = fstring;
+        }
+    }
+
     /**
-     * 对整个源码做词法屏蔽：注释与字符串字面量（含跨行三引号 {@code """} / {@code '''}
+     * 对整个源码做词法屏蔽：注释与普通字符串字面量（含跨行三引号 {@code """} / {@code '''}
      * 与反斜杠续行）的内容替换为占位符，返回与原文逐字符等长、换行结构不变的文本。
      *
-     * <p>跨行跟踪三引号状态，避免“闭合行 {@code """; import os} 被当作字符串吞掉”
-     * 导致的安全黑名单绕过；反斜杠续行保留换行，避免屏蔽文本与原文行号错位；
-     * 同时保证教学 docstring 中的关键字不参与判定。</p>
+     * <p>对于 f-string（{@code f"..."} / {@code rf"..."} / {@code f"""..."""}），字面量文本仍屏蔽，
+     * 但 {@code {...}} 中的可执行表达式保持可见（内部嵌套字符串再按规则屏蔽），
+     * 防止通过 {@code f"{__import__('os')}"} / {@code f"{eval(...)}"} / {@code f"{1/0}"} 绕过安全预检与熔断。</p>
      */
     static String maskSource(String source) {
+        return scanSource(source).masked();
+    }
+
+    private static MaskScan scanSource(String source) {
         if (source == null || source.isEmpty()) {
-            return "";
+            return new MaskScan("", Map.of());
         }
-        String s = source.replace("\r\n", "\n").replace('\r', '\n');
-        StringBuilder out = new StringBuilder(s.length());
-        int n = s.length();
-        int i = 0;
-        char quote = 0;
-        boolean triple = false;
-        boolean comment = false;
-        while (i < n) {
-            char c = s.charAt(i);
-            if (comment) {
-                if (c == '\n') {
-                    comment = false;
-                    out.append('\n');
+        return new SourceScanner(source.replace("\r\n", "\n").replace('\r', '\n')).scan();
+    }
+
+    /** 词法扫描器：拆分注释、字符串字面量（含三引号与 f-string）、代码态，保持低复杂度与严格下标对齐。 */
+    private static final class SourceScanner {
+        private final String s;
+        private final StringBuilder out;
+        private final Map<Integer, Integer> continuationCuts = new HashMap<>();
+        private final Deque<StringCtx> stack = new ArrayDeque<>();
+        private int pos;
+        private int lineIndex;
+        private int lineStart;
+        private boolean comment;
+
+        SourceScanner(String normalized) {
+            this.s = normalized;
+            this.out = new StringBuilder(normalized.length());
+        }
+
+        MaskScan scan() {
+            while (pos < s.length()) {
+                if (comment) {
+                    stepComment();
                 } else {
-                    out.append(' ');
+                    StringCtx top = stack.peek();
+                    if (top != null && top.exprDepth == 0) {
+                        stepStringLiteral(top);
+                    } else {
+                        stepCode(top);
+                    }
                 }
-                i++;
-                continue;
             }
-            if (triple) {
-                if (c == quote && i + 2 < n && s.charAt(i + 1) == quote && s.charAt(i + 2) == quote) {
-                    out.append(c).append(c).append(c);
-                    i += 3;
-                    triple = false;
-                    quote = 0;
-                    continue;
-                }
-                if (c == '\\' && i + 1 < n) {
-                    char next = s.charAt(i + 1);
-                    out.append(' ').append(next == '\n' ? '\n' : ' ');
-                    i += 2;
-                    continue;
-                }
-                out.append(c == '\n' ? '\n' : '#');
-                i++;
-                continue;
+            return new MaskScan(out.toString(), continuationCuts);
+        }
+
+        private void stepComment() {
+            if (s.charAt(pos) == '\n') {
+                comment = false;
+                appendNewline();
+            } else {
+                out.append(' ');
+                pos++;
             }
-            if (quote != 0) {
-                if (c == '\\' && i + 1 < n) {
-                    // 续行（\ + 换行）必须保留换行，否则屏蔽文本与原文行号错位
-                    char next = s.charAt(i + 1);
-                    out.append(' ').append(next == '\n' ? '\n' : ' ');
-                    i += 2;
-                    continue;
+        }
+
+        private void stepStringLiteral(StringCtx top) {
+            char c = s.charAt(pos);
+            if (top.triple && isTripleQuoteAt(pos, top.quote)) {
+                out.append(c).append(c).append(c);
+                pos += 3;
+                stack.pop();
+                return;
+            }
+            if (!top.triple && c == top.quote) {
+                out.append(c);
+                pos++;
+                stack.pop();
+                return;
+            }
+            if (c == '\\' && pos + 1 < s.length()) {
+                stepStringEscape();
+                return;
+            }
+            if (c == '\n') {
+                if (!top.triple) {
+                    unwindNonTriple(stack);
                 }
-                if (c == quote) {
-                    out.append(quote);
-                    quote = 0;
-                    i++;
-                    continue;
+                appendNewline();
+                return;
+            }
+            if (top.fstring && stepFStringBrace(top, c)) {
+                return;
+            }
+            out.append('#');
+            pos++;
+        }
+
+        private void stepStringEscape() {
+            char next = s.charAt(pos + 1);
+            if (next == '\n') {
+                // 续行（\ + 换行）必须保留换行并记录列号，避免与原文行号错位
+                continuationCuts.put(lineIndex, pos - lineStart);
+                out.append(' ');
+                pos++;
+                appendNewline();
+                return;
+            }
+            out.append("  ");
+            pos += 2;
+        }
+
+        private boolean stepFStringBrace(StringCtx top, char c) {
+            if ((c == '{' || c == '}') && pos + 1 < s.length() && s.charAt(pos + 1) == c) {
+                out.append("##");
+                pos += 2;
+                return true;
+            }
+            if (c == '{') {
+                top.exprDepth = 1;
+                out.append('{');
+                pos++;
+                return true;
+            }
+            return false;
+        }
+
+        private void stepCode(StringCtx top) {
+            char c = s.charAt(pos);
+            if (c == '\n') {
+                if (top != null && !top.triple) {
+                    unwindNonTriple(stack);
                 }
-                if (c == '\n') {
-                    quote = 0;
-                    out.append('\n');
-                    i++;
-                    continue;
-                }
-                out.append('#');
-                i++;
-                continue;
+                appendNewline();
+                return;
+            }
+            if (top != null && top.exprDepth > 0 && (c == '{' || c == '}')) {
+                top.exprDepth += (c == '{') ? 1 : -1;
+                out.append(c);
+                pos++;
+                return;
             }
             if (c == '#') {
                 comment = true;
                 out.append(' ');
-                i++;
-                continue;
+                pos++;
+                return;
             }
-            if ((c == '"' || c == '\'') && i + 2 < n && s.charAt(i + 1) == c && s.charAt(i + 2) == c) {
-                quote = c;
-                triple = true;
-                out.append(c).append(c).append(c);
-                i += 3;
-                continue;
+            if (c == '\\' && isCodeContinuation(s, pos)) {
+                continuationCuts.put(lineIndex, pos - lineStart);
+                out.append(c);
+                pos++;
+                return;
             }
             if (c == '"' || c == '\'') {
-                quote = c;
-                out.append(c);
-                i++;
-                continue;
+                openString(c);
+                return;
             }
             out.append(c);
-            i++;
+            pos++;
         }
-        return out.toString();
+
+        private void openString(char quote) {
+            boolean fstring = isFStringPrefix(s, pos);
+            if (isTripleQuoteAt(pos, quote)) {
+                stack.push(new StringCtx(quote, true, fstring));
+                out.append(quote).append(quote).append(quote);
+                pos += 3;
+            } else {
+                stack.push(new StringCtx(quote, false, fstring));
+                out.append(quote);
+                pos++;
+            }
+        }
+
+        private boolean isTripleQuoteAt(int index, char quote) {
+            return index + 2 < s.length()
+                    && s.charAt(index) == quote
+                    && s.charAt(index + 1) == quote
+                    && s.charAt(index + 2) == quote;
+        }
+
+        private void appendNewline() {
+            out.append('\n');
+            pos++;
+            lineIndex++;
+            lineStart = pos;
+        }
     }
 
-    /** print 参数求值：按顶层逗号拆参，逐参数识别 f-string，多参数以空格连接。 */
+    private static void unwindNonTriple(Deque<StringCtx> stack) {
+        while (!stack.isEmpty() && !stack.peek().triple) {
+            stack.pop();
+        }
+    }
+
+    private static boolean isCodeContinuation(String s, int backslashIndex) {
+        int j = backslashIndex + 1;
+        while (j < s.length() && (s.charAt(j) == ' ' || s.charAt(j) == '\t')) {
+            j++;
+        }
+        return j < s.length() && s.charAt(j) == '\n';
+    }
+
+    /** 判断引号前是否紧贴合法的 Python f-string 前缀（f / rf / fr，忽略大小写，且左侧为非标识符边界）。 */
+    private static boolean isFStringPrefix(String s, int quoteIndex) {
+        if (quoteIndex <= 0) {
+            return false;
+        }
+        char p1 = Character.toLowerCase(s.charAt(quoteIndex - 1));
+        int prefixStart;
+        if (p1 == 'f') {
+            boolean hasRawPrefix = quoteIndex >= 2 && Character.toLowerCase(s.charAt(quoteIndex - 2)) == 'r';
+            prefixStart = quoteIndex - (hasRawPrefix ? 2 : 1);
+        } else if (p1 == 'r' && quoteIndex >= 2 && Character.toLowerCase(s.charAt(quoteIndex - 2)) == 'f') {
+            prefixStart = quoteIndex - 2;
+        } else {
+            return false;
+        }
+        return prefixStart == 0 || !isIdentChar(s.charAt(prefixStart - 1));
+    }
+
+    private static boolean isIdentChar(char c) {
+        return Character.isLetterOrDigit(c) || c == '_';
+    }
+
+    /** print 参数求值：按顶层逗号拆参，逐参数求值（含 f-string 及其拼接），多参数以空格连接。 */
     private static String renderPrint(String args, Map<String, String> vars, Map<String, Kind> kinds) {
         String raw = args.strip();
         if (raw.isEmpty()) {
@@ -305,45 +436,70 @@ record MockDebugTrace(List<Frame> frames, Map<String, String> finalLocals, Strin
             if (i > 0) {
                 sb.append(' ');
             }
-            String arg = parts.get(i).strip();
-            String fstring = asFStringBody(arg);
-            sb.append(fstring != null ? interpolate(fstring, vars, kinds) : evalVal(arg, vars, kinds).text());
+            sb.append(evalVal(parts.get(i).strip(), vars, kinds).text());
         }
         return sb.toString();
     }
 
-    /** 若整体是一个 f-string 字面量，返回其引号内的内容；否则 null。 */
+    /** 若整体是单个 f-string 字面量（首尾引号属于同一字面量），返回其引号内的内容；否则 null。 */
     private static String asFStringBody(String arg) {
-        if (arg.length() < 3) {
+        int quoteStart = fStringQuoteStart(arg);
+        if (quoteStart < 0) {
             return null;
         }
-        char prefix = arg.charAt(0);
-        if (prefix != 'f' && prefix != 'F') {
-            return null;
+        char q = arg.charAt(quoteStart);
+        for (int i = quoteStart + 1; i < arg.length(); i++) {
+            char c = arg.charAt(i);
+            if (c == '\\' && i + 1 < arg.length()) {
+                i++;
+            } else if ((c == '{' || c == '}') && i + 1 < arg.length() && arg.charAt(i + 1) == c) {
+                i++;
+            } else if (c == '{') {
+                int end = findMatchingBrace(arg, i);
+                if (end < 0) {
+                    return null;
+                }
+                i = end;
+            } else if (c == q) {
+                return i == arg.length() - 1 ? arg.substring(quoteStart + 1, arg.length() - 1) : null;
+            }
         }
-        char q = arg.charAt(1);
-        if (q != '"' && q != '\'') {
-            return null;
-        }
-        if (arg.charAt(arg.length() - 1) != q) {
-            return null;
-        }
-        return arg.substring(2, arg.length() - 1);
+        return null;
     }
 
-    private static String interpolate(String template, Map<String, String> vars, Map<String, Kind> kinds) {
+    private static int fStringQuoteStart(String arg) {
+        if (arg.length() < 3) {
+            return -1;
+        }
+        char c0 = Character.toLowerCase(arg.charAt(0));
+        char c1 = Character.toLowerCase(arg.charAt(1));
+        if (c0 == 'f' && (arg.charAt(1) == '"' || arg.charAt(1) == '\'')) {
+            return 1;
+        }
+        if (((c0 == 'f' && c1 == 'r') || (c0 == 'r' && c1 == 'f'))
+                && arg.length() >= 4 && (arg.charAt(2) == '"' || arg.charAt(2) == '\'')) {
+            return 2;
+        }
+        return -1;
+    }
+
+    private static String interpolate(String template, boolean rawFString, Map<String, String> vars,
+                                      Map<String, Kind> kinds) {
         StringBuilder sb = new StringBuilder();
         int i = 0;
         while (i < template.length()) {
             char c = template.charAt(i);
-            if (c == '{' && i + 1 < template.length() && template.charAt(i + 1) == '{') {
+            if (!rawFString && c == '\\' && i + 1 < template.length()) {
+                sb.append(unescapeChar(template.charAt(i + 1)));
+                i += 2;
+            } else if (c == '{' && i + 1 < template.length() && template.charAt(i + 1) == '{') {
                 sb.append('{');
                 i += 2;
             } else if (c == '}' && i + 1 < template.length() && template.charAt(i + 1) == '}') {
                 sb.append('}');
                 i += 2;
             } else if (c == '{') {
-                int end = template.indexOf('}', i);
+                int end = findMatchingBrace(template, i);
                 if (end < 0) {
                     sb.append(template.substring(i));
                     break;
@@ -356,6 +512,31 @@ record MockDebugTrace(List<Frame> frames, Map<String, String> finalLocals, Strin
             }
         }
         return sb.toString();
+    }
+
+    private static int findMatchingBrace(String template, int openIndex) {
+        int depth = 1;
+        char quote = 0;
+        for (int i = openIndex + 1; i < template.length(); i++) {
+            char c = template.charAt(i);
+            if (quote != 0) {
+                if (c == '\\' && i + 1 < template.length()) {
+                    i++;
+                } else if (c == quote) {
+                    quote = 0;
+                }
+            } else if (c == '"' || c == '\'') {
+                quote = c;
+            } else if (c == '{') {
+                depth++;
+            } else if (c == '}') {
+                depth--;
+                if (depth == 0) {
+                    return i;
+                }
+            }
+        }
+        return -1;
     }
 
     /** 求值并返回文本（保留原表达式文本作为未支持表达式的兜底）。 */
@@ -375,6 +556,11 @@ record MockDebugTrace(List<Frame> frames, Map<String, String> finalLocals, Strin
         String literal = asSingleStringLiteral(e);
         if (literal != null) {
             return new Val(Kind.STRING, literal);
+        }
+        String fBody = asFStringBody(e);
+        if (fBody != null) {
+            boolean rawFString = fStringQuoteStart(e) == 2;
+            return new Val(Kind.STRING, interpolate(fBody, rawFString, vars, kinds));
         }
         if (IDENTIFIER.matcher(e).matches()) {
             if (vars.containsKey(e)) {
@@ -425,7 +611,7 @@ record MockDebugTrace(List<Frame> frames, Map<String, String> finalLocals, Strin
         return null;
     }
 
-    /** 加法：保留操作数类型（数值相加 / 字符串拼接 / 列表拼接）。 */
+    /** 加法：严格保留操作数类型（数值相加 / 同类容器拼接 / 字符串拼接），不兼容类型回退原表达式。 */
     private static Val addValues(Val left, Val right) {
         if (left.kind() == Kind.NUMBER && right.kind() == Kind.NUMBER) {
             Double a = asNumber(left.text());
@@ -435,12 +621,15 @@ record MockDebugTrace(List<Frame> frames, Map<String, String> finalLocals, Strin
             }
         }
         if (left.kind() == Kind.LIST && right.kind() == Kind.LIST) {
-            return new Val(Kind.LIST, concatLists(left.text(), right.text()));
+            String merged = concatSameContainers(left.text(), right.text());
+            if (merged != null) {
+                return new Val(Kind.LIST, merged);
+            }
         }
-        if (left.kind() == Kind.UNKNOWN || right.kind() == Kind.UNKNOWN) {
-            return Val.unknown(left.text() + " + " + right.text());
+        if (left.kind() == Kind.STRING && right.kind() == Kind.STRING) {
+            return new Val(Kind.STRING, left.text() + right.text());
         }
-        return new Val(Kind.STRING, left.text() + right.text());
+        return Val.unknown(left.text() + " + " + right.text());
     }
 
     /** 复合赋值运算：+ 走类型化加法，其余仅支持数值，不支持时保留原值。 */
@@ -461,16 +650,26 @@ record MockDebugTrace(List<Frame> frames, Map<String, String> finalLocals, Strin
         };
     }
 
-    private static String concatLists(String left, String right) {
-        String a = left.length() >= 2 ? left.substring(1, left.length() - 1).strip() : "";
-        String b = right.length() >= 2 ? right.substring(1, right.length() - 1).strip() : "";
+    private static String concatSameContainers(String left, String right) {
+        if (left.length() < 2 || right.length() < 2) {
+            return null;
+        }
+        char open = left.charAt(0);
+        char close = left.charAt(left.length() - 1);
+        boolean listPair = open == '[' && close == ']' && right.charAt(0) == '[' && right.charAt(right.length() - 1) == ']';
+        boolean tuplePair = open == '(' && close == ')' && right.charAt(0) == '(' && right.charAt(right.length() - 1) == ')';
+        if (!listPair && !tuplePair) {
+            return null;
+        }
+        String a = left.substring(1, left.length() - 1).strip();
+        String b = right.substring(1, right.length() - 1).strip();
         if (a.isEmpty()) {
-            return "[" + b + "]";
+            return String.valueOf(open) + b + close;
         }
         if (b.isEmpty()) {
-            return "[" + a + "]";
+            return String.valueOf(open) + a + close;
         }
-        return "[" + a + ", " + b + "]";
+        return String.valueOf(open) + a + ", " + b + close;
     }
 
     private static Double asNumber(String text) {
