@@ -3,6 +3,7 @@ package com.teacherai.block5.runtime.mock;
 import com.teacherai.contract.common.ApiResponse;
 import com.teacherai.contract.common.BusinessException;
 import com.teacherai.contract.common.ErrorCode;
+import com.teacherai.contract.common.IdGenerator;
 import com.teacherai.contract.lesson.CodeBlockDTO;
 import com.teacherai.contract.lesson.LessonCodeQueryService;
 import com.teacherai.contract.sandbox.CloseCodeSessionDTO;
@@ -33,7 +34,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
 import java.util.TreeSet;
-import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.function.IntPredicate;
@@ -75,9 +75,9 @@ public class MockCodeSandboxController {
     /** 死循环判定：词边界 + 条件数值化，覆盖 while True / while 1 / while 1.0 / while 0x1。 */
     private static final Pattern WHILE_LOOP = Pattern.compile(
             "\\bwhile\\s+([^:\\n]+):", Pattern.CASE_INSENSITIVE);
-    /** 恒真条件字面量。 */
+    /** 恒真条件字面量（支持 True / 1 / 1. / 1.0 / 0x1 / 0b1 / 0o1）。 */
     private static final Pattern TRUTHY_LITERAL = Pattern.compile(
-            "^(?:true|1|1\\.0+|0x1|0b1|0o1)$", Pattern.CASE_INSENSITIVE);
+            "^(?:true|1|1\\.0*|0x1|0b1|0o1)$", Pattern.CASE_INSENSITIVE);
     /** iter(int, 1) 无限迭代器。 */
     private static final Pattern INFINITE_ITER = Pattern.compile(
             "\\biter\\s*\\(\\s*int\\s*,\\s*1\\s*\\)", Pattern.CASE_INSENSITIVE);
@@ -86,9 +86,9 @@ public class MockCodeSandboxController {
             "\\braise\\b|\\bZeroDivisionError\\b", Pattern.CASE_INSENSITIVE);
     /** 文件 IO。 */
     private static final Pattern FILE_IO = Pattern.compile("\\bopen\\s*\\(", Pattern.CASE_INSENSITIVE);
-    /** 除零：捕获分母字面量后再数值化判断，避免 0x2 误判、0.0 漏判。 */
+    /** 除零：覆盖 /、//、/=、//=，捕获分母字面量后再数值化判断，避免 0x2 误判、0.0/-0x0 漏判。 */
     private static final Pattern DIVISION = Pattern.compile(
-            "/\\s*(-?(?:0[xX][0-9a-fA-F]+|0[bB][01]+|0[oO][0-7]+|\\d+(?:\\.\\d*)?|\\.\\d+))");
+            "/=?\\s*(-?(?:0[xX][0-9a-fA-F]+|0[bB][01]+|0[oO][0-7]+|\\d+(?:\\.\\d*)?|\\.\\d+))");
 
     private final LessonCodeQueryService lessonCodeQueryService;
     private final ConcurrentHashMap<String, MockDebugSession> sessions = new ConcurrentHashMap<>();
@@ -133,7 +133,7 @@ public class MockCodeSandboxController {
             }
         }
 
-        String sessionId = "dbg-" + UUID.randomUUID().toString().replace("-", "").substring(0, 10);
+        String sessionId = IdGenerator.prefixed("dbg-", 10);
         MockDebugSession session = new MockDebugSession(sessionId, versionId, codeBlockId, language, sourceCode, codeOnly);
         sessions.put(sessionId, session);
         return ApiResponse.ok(session.toDto());
@@ -167,6 +167,7 @@ public class MockCodeSandboxController {
             throw new BusinessException(ErrorCode.INVALID_DEBUG_COMMAND, "调试指令不能为空");
         }
         DebugCommandType cmd = req.command();
+        String updatedStatus;
         synchronized (session) {
             switch (cmd) {
                 case SET_BREAKPOINT -> {
@@ -189,8 +190,9 @@ public class MockCodeSandboxController {
                     ));
                 }
             }
+            updatedStatus = session.status;
         }
-        return ApiResponse.ok(new DebugCommandAckDTO(true, session.status));
+        return ApiResponse.ok(new DebugCommandAckDTO(true, updatedStatus));
     }
 
     @DeleteMapping("/{sessionId}")
@@ -281,12 +283,40 @@ public class MockCodeSandboxController {
         }
         Matcher matcher = WHILE_LOOP.matcher(codeOnlySource);
         while (matcher.find()) {
-            String condition = matcher.group(1).strip();
+            String condition = stripOuterParens(matcher.group(1));
             if (TRUTHY_LITERAL.matcher(condition).matches()) {
                 return true;
             }
         }
         return false;
+    }
+
+    /** 剥离成对包裹整段条件的外层括号（如 {@code (True)} → {@code True}），不误拆 {@code (a) and (b)}。 */
+    private static String stripOuterParens(String expr) {
+        String s = expr.strip();
+        while (isWrappedBySingleParenPair(s)) {
+            s = s.substring(1, s.length() - 1).strip();
+        }
+        return s;
+    }
+
+    private static boolean isWrappedBySingleParenPair(String s) {
+        if (s.length() < 2 || s.charAt(0) != '(' || s.charAt(s.length() - 1) != ')') {
+            return false;
+        }
+        int depth = 0;
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (c == '(') {
+                depth++;
+            } else if (c == ')') {
+                depth--;
+                if (depth == 0 && i < s.length() - 1) {
+                    return false;
+                }
+            }
+        }
+        return depth == 0;
     }
 
     private static boolean looksLikeRuntimeError(String codeOnlySource) {
@@ -302,9 +332,12 @@ public class MockCodeSandboxController {
         return false;
     }
 
-    /** 数值化判断分母是否为 0，兼容 0 / 0.0 / 0x0 / 0b0 / 0o0。 */
+    /** 数值化判断分母是否为 0，兼容 0 / 0.0 / 0x0 / 0b0 / 0o0 及前导负号。 */
     private static boolean isZeroLiteral(String literal) {
         String text = literal.strip();
+        if (text.startsWith("-")) {
+            text = text.substring(1);
+        }
         try {
             if (text.startsWith("0x") || text.startsWith("0X")) {
                 return Long.parseLong(text.substring(2), 16) == 0;
