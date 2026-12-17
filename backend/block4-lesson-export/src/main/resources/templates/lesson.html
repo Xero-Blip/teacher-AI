@@ -1,0 +1,62 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="generator" content="teacherai-block4-lesson-renderer">
+    <title>{{TITLE}}</title>
+    <style>
+{{STYLE}}
+    </style>
+</head>
+<body data-gate="{{GATE_STATUS}}" data-version-id="{{VERSION_ID}}">
+<div id="readingProgress" aria-hidden="true"></div>
+
+<div class="page">
+    <header class="lesson-head">
+        <div class="lesson-head__top">
+            <p class="eyebrow">{{EYEBROW}}</p>
+            <button type="button" class="print-btn" data-print>打印讲义</button>
+        </div>
+        <h1>{{TITLE}}</h1>
+        <div class="meta">
+{{META_CHIPS}}
+        </div>
+    </header>
+
+    <div class="layout">
+        <main class="main-col">
+            <section class="outcomes" aria-labelledby="outcomes-title">
+                <p class="outcomes__eyebrow">Learning outcomes</p>
+                <h2 id="outcomes-title">学完这一课，你将能够</h2>
+                <ul>
+{{OUTCOMES}}
+                </ul>
+            </section>
+
+{{BLOCKS}}
+
+{{GLOSSARY}}
+        </main>
+
+        <aside class="toc-col" aria-label="本课目录">
+            <nav class="toc">
+                <p class="toc__title">本课目录</p>
+                <ol class="toc__list">
+{{TOC}}
+                </ol>
+            </nav>
+        </aside>
+    </div>
+
+    <footer class="lesson-foot">
+        <div><strong>AI 互动式教学智能体</strong> · 区块 4 课时版本管理与渲染导出</div>
+        <div>版本 {{VERSION_ID}} · {{VERSION_LABEL}} · 修订说明：{{COMMIT_NOTE}}</div>
+    </footer>
+</div>
+
+<script>
+{{SCRIPT}}
+</script>
+</body>
+</html>

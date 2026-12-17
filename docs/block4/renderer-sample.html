@@ -1,0 +1,1415 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="generator" content="teacherai-block4-lesson-renderer">
+    <title>单链表反转：用指针把链子接回去</title>
+    <style>
+/* ------------------------------------------------------------------
+   lessons-style lesson handout: warm paper, deep pine ink, hard shadows.
+   Everything is inline and offline; no webfont or CDN is referenced.
+   ------------------------------------------------------------------ */
+:root {
+    --paper: #f8f9f5;
+    --paper-alt: #eef2e9;
+    --ink: #203b32;
+    --forest: #267650;
+    --outcomes: #284d39;
+    --tip: #855619;
+    --gotcha: #a83e30;
+    --line: #d5ddd2;
+    --muted: #5e7068;
+    --code-bg: #1f2e29;
+    --code-ink: #e7efe9;
+    --hard-shadow: 3px 3px 0 rgba(32, 59, 50, 0.16);
+    --sans: "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans SC", Arial, sans-serif;
+    --serif: "Source Han Serif SC", "Noto Serif SC", "Songti SC", "STSong", Georgia, "Times New Roman", serif;
+    --mono: "SFMono-Regular", Consolas, "Liberation Mono", Menlo, "Courier New", monospace;
+}
+
+* {
+    box-sizing: border-box;
+}
+
+html {
+    scroll-behavior: smooth;
+    scroll-padding-top: 24px;
+}
+
+body {
+    margin: 0;
+    background: var(--paper);
+    color: var(--ink);
+    font-family: var(--sans);
+    font-size: 16px;
+    line-height: 1.75;
+    -webkit-font-smoothing: antialiased;
+}
+
+::selection {
+    background: #cfe4d5;
+    color: #163027;
+}
+
+a {
+    color: var(--forest);
+}
+
+h1, h2, h3, h4, h5, h6 {
+    font-family: var(--serif);
+    color: var(--ink);
+    line-height: 1.3;
+    letter-spacing: 0.01em;
+}
+
+/* ---------------------------- scroll progress ---------------------------- */
+#readingProgress {
+    position: fixed;
+    top: 0;
+    left: 0;
+    width: 0;
+    height: 2px;
+    background: var(--forest);
+    z-index: 1000;
+    transition: width 80ms linear;
+}
+
+/* ------------------------------- page shell ------------------------------ */
+.page {
+    max-width: 1080px;
+    margin: 0 auto;
+    padding: 0 28px 64px;
+}
+
+.lesson-head {
+    max-width: 986px;
+    margin: 0 auto;
+    padding: 36px 0 26px;
+}
+
+.lesson-head__top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+}
+
+.eyebrow {
+    margin: 0;
+    color: var(--forest);
+    font-size: 0.74rem;
+    font-weight: 700;
+    letter-spacing: 0.2em;
+    text-transform: uppercase;
+}
+
+.lesson-head h1 {
+    margin: 10px 0 16px;
+    font-size: clamp(2rem, 5vw, 3.1rem);
+    font-weight: 800;
+    overflow-wrap: anywhere;
+}
+
+.meta {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+}
+
+.chip {
+    display: inline-block;
+    padding: 4px 12px;
+    border: 1px solid var(--line);
+    border-radius: 999px;
+    background: var(--paper-alt);
+    color: #40554c;
+    font-size: 0.76rem;
+    font-weight: 600;
+    letter-spacing: 0.02em;
+}
+
+.print-btn,
+.copy-btn {
+    border: 1px solid var(--ink);
+    border-radius: 999px;
+    background: var(--paper);
+    color: var(--ink);
+    padding: 8px 16px;
+    font: inherit;
+    font-size: 0.78rem;
+    font-weight: 700;
+    line-height: 1.2;
+    cursor: pointer;
+    box-shadow: var(--hard-shadow);
+    transition: transform 120ms ease, box-shadow 120ms ease, background 120ms ease;
+}
+
+.print-btn:hover,
+.copy-btn:hover {
+    background: #fbfcf8;
+    transform: translate(-1px, -1px);
+    box-shadow: 4px 4px 0 rgba(32, 59, 50, 0.18);
+}
+
+.print-btn:active,
+.copy-btn:active {
+    transform: translate(2px, 2px);
+    box-shadow: 1px 1px 0 rgba(32, 59, 50, 0.18);
+}
+
+.copy-btn.is-done {
+    background: var(--forest);
+    border-color: var(--forest);
+    color: #fff;
+}
+
+/* --------------------------------- layout -------------------------------- */
+.layout {
+    display: grid;
+    grid-template-columns: minmax(0, 760px) 170px;
+    justify-content: center;
+    column-gap: 56px;
+    align-items: start;
+}
+
+.main-col {
+    min-width: 0;
+}
+
+.toc-col {
+    min-width: 0;
+}
+
+/* ------------------------------ outcomes card ---------------------------- */
+.outcomes {
+    margin: 0 0 8px;
+    padding: 26px 30px 24px;
+    border-radius: 18px;
+    background: var(--outcomes);
+    color: #f2f7ef;
+    box-shadow: 3px 3px 0 rgba(20, 43, 33, 0.24);
+}
+
+.outcomes__eyebrow {
+    margin: 0 0 6px;
+    color: #b9d6c1;
+    font-size: 0.72rem;
+    font-weight: 700;
+    letter-spacing: 0.2em;
+    text-transform: uppercase;
+}
+
+.outcomes h2 {
+    margin: 0 0 14px;
+    color: #fff;
+    font-size: 1.18rem;
+    font-weight: 700;
+}
+
+.outcomes ul {
+    margin: 0;
+    padding: 0;
+    list-style: none;
+    display: grid;
+    gap: 9px;
+}
+
+.outcomes li {
+    position: relative;
+    padding-left: 1.65rem;
+    color: #eef6ee;
+    line-height: 1.7;
+}
+
+.outcomes li::before {
+    content: "✓";
+    position: absolute;
+    left: 0;
+    top: 0;
+    color: #a8d7b5;
+    font-weight: 800;
+}
+
+/* --------------------------------- blocks -------------------------------- */
+.block {
+    margin-top: 46px;
+}
+
+.block__eyebrow {
+    margin: 0 0 6px;
+    color: var(--forest);
+    font-size: 0.72rem;
+    font-weight: 700;
+    letter-spacing: 0.14em;
+    text-transform: uppercase;
+}
+
+.block__type {
+    color: var(--muted);
+    font-weight: 600;
+    letter-spacing: 0.08em;
+}
+
+.block h2 {
+    margin: 0 0 16px;
+    padding-bottom: 10px;
+    border-bottom: 1px solid var(--line);
+    font-size: 1.62rem;
+    font-weight: 700;
+}
+
+.block h3 {
+    margin: 28px 0 10px;
+    font-size: 1.25rem;
+}
+
+.block h4 {
+    margin: 22px 0 8px;
+    font-size: 1.08rem;
+}
+
+.block h5,
+.block h6 {
+    margin: 18px 0 6px;
+    font-size: 0.98rem;
+}
+
+.block p {
+    margin: 12px 0;
+}
+
+.block ul,
+.block ol {
+    margin: 12px 0;
+    padding-left: 1.5rem;
+}
+
+.block li {
+    margin: 6px 0;
+}
+
+.block li::marker {
+    color: var(--forest);
+    font-weight: 700;
+}
+
+.block blockquote {
+    margin: 18px 0;
+    padding: 12px 18px;
+    border-left: 4px solid var(--forest);
+    border-radius: 0 10px 10px 0;
+    background: var(--paper-alt);
+    color: #334d43;
+}
+
+.block blockquote > :first-child {
+    margin-top: 0;
+}
+
+.block blockquote > :last-child {
+    margin-bottom: 0;
+}
+
+.block hr {
+    margin: 28px 0;
+    border: 0;
+    border-top: 1px solid var(--line);
+}
+
+.block code {
+    font-family: var(--mono);
+}
+
+.block :not(pre) > code {
+    padding: 0.12em 0.38em;
+    border-radius: 4px;
+    background: #e5ece2;
+    color: #1f4938;
+    font-size: 0.9em;
+    overflow-wrap: anywhere;
+}
+
+.block pre {
+    margin: 0;
+    padding: 18px 20px;
+    border-radius: 12px;
+    background: var(--code-bg);
+    color: var(--code-ink);
+    font-family: var(--mono);
+    font-size: 0.86rem;
+    line-height: 1.7;
+    overflow-x: auto;
+    tab-size: 4;
+}
+
+.block pre code {
+    color: inherit;
+    background: transparent;
+    padding: 0;
+    font-size: inherit;
+    white-space: pre;
+}
+
+.empty {
+    color: var(--muted);
+    font-style: italic;
+}
+
+/* -------------------------------- callouts ------------------------------- */
+.callout {
+    margin: 18px 0;
+    padding: 16px 20px;
+    border: 1px solid var(--line);
+    border-radius: 12px;
+    box-shadow: var(--hard-shadow);
+}
+
+.callout::before {
+    display: block;
+    margin-bottom: 6px;
+    font-size: 0.72rem;
+    font-weight: 800;
+    letter-spacing: 0.16em;
+}
+
+.callout > :first-child {
+    margin-top: 0;
+}
+
+.callout > :last-child {
+    margin-bottom: 0;
+}
+
+.callout--tip {
+    background: #faf1df;
+    border-color: #e2c28b;
+}
+
+.callout--tip::before {
+    content: "小贴士";
+    color: var(--tip);
+}
+
+.callout--gotcha {
+    background: #faeae5;
+    border-color: #e0b0a3;
+}
+
+.callout--gotcha::before {
+    content: "易错点";
+    color: var(--gotcha);
+}
+
+/* --------------------------------- code ---------------------------------- */
+.code-block {
+    margin: 18px 0 8px;
+}
+
+.code-block__toolbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 10px;
+    margin-bottom: 10px;
+}
+
+.code-tabs {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+}
+
+.code-tab {
+    padding: 6px 13px;
+    border: 1px solid var(--line);
+    border-radius: 999px;
+    background: var(--paper);
+    color: var(--ink);
+    font: inherit;
+    font-size: 0.76rem;
+    font-weight: 700;
+    line-height: 1.3;
+    cursor: pointer;
+    box-shadow: 2px 2px 0 rgba(32, 59, 50, 0.12);
+    transition: background 120ms ease, color 120ms ease, transform 120ms ease;
+}
+
+.code-tab:hover {
+    transform: translateY(-1px);
+}
+
+.code-tab.is-active {
+    background: var(--forest);
+    border-color: var(--forest);
+    color: #fff;
+}
+
+.code-panel[hidden] {
+    display: none;
+}
+
+.code-panel {
+    border-radius: 12px;
+}
+
+.code-line.is-changed {
+    background: #f7d96b;
+    color: #1f2e29;
+    box-shadow: -3px 0 0 #f7d96b, 3px 0 0 #f7d96b;
+    border-radius: 2px;
+}
+
+.code-diff {
+    margin: 10px 2px 0;
+    padding: 9px 14px;
+    border-left: 3px solid var(--tip);
+    border-radius: 0 8px 8px 0;
+    background: #faf1df;
+    color: #4d3a1e;
+    font-size: 0.88rem;
+}
+
+.code-diff--note {
+    border-left-color: var(--forest);
+    background: #eaf2e8;
+    color: #294438;
+}
+
+.code-diff__label {
+    display: inline-block;
+    margin-right: 8px;
+    color: var(--tip);
+    font-size: 0.7rem;
+    font-weight: 800;
+    letter-spacing: 0.12em;
+}
+
+.code-diff--note .code-diff__label {
+    color: var(--forest);
+}
+
+.run-hint {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: 8px;
+    margin: 12px 2px 0;
+    color: var(--muted);
+    font-size: 0.8rem;
+}
+
+.run-hint__label {
+    font-weight: 700;
+    letter-spacing: 0.08em;
+}
+
+.run-hint code {
+    padding: 2px 8px;
+    border-radius: 5px;
+    background: var(--paper-alt);
+    color: var(--ink);
+    overflow-wrap: anywhere;
+}
+
+/* --------------------------------- quiz ---------------------------------- */
+.quiz {
+    margin: 20px 0 8px;
+    padding: 20px;
+    border: 1px solid var(--line);
+    border-radius: 14px;
+    background: var(--paper-alt);
+    box-shadow: var(--hard-shadow);
+}
+
+.quiz__question {
+    margin: 0 0 14px;
+    font-weight: 700;
+}
+
+.quiz__options {
+    display: grid;
+    gap: 10px;
+}
+
+.quiz-option {
+    display: flex;
+    align-items: flex-start;
+    gap: 12px;
+    width: 100%;
+    padding: 10px 14px;
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    background: #fff;
+    color: var(--ink);
+    font: inherit;
+    font-size: 0.94rem;
+    line-height: 1.6;
+    text-align: left;
+    cursor: pointer;
+    box-shadow: 3px 3px 0 rgba(32, 59, 50, 0.12);
+    transition: transform 120ms ease, box-shadow 120ms ease, border-color 120ms ease, background 120ms ease;
+}
+
+.quiz-option:hover:not(:disabled) {
+    transform: translate(-1px, -1px);
+    box-shadow: 4px 4px 0 rgba(32, 59, 50, 0.15);
+}
+
+.quiz-option:disabled {
+    cursor: default;
+    opacity: 0.72;
+}
+
+.quiz-option__key {
+    display: inline-flex;
+    flex: none;
+    align-items: center;
+    justify-content: center;
+    width: 1.65rem;
+    height: 1.65rem;
+    border-radius: 50%;
+    background: var(--forest);
+    color: #fff;
+    font-size: 0.76rem;
+    font-weight: 800;
+}
+
+.quiz-option__text {
+    flex: 1 1 auto;
+    min-width: 0;
+    overflow-wrap: anywhere;
+}
+
+.quiz-option__mark {
+    flex: none;
+    margin-left: auto;
+    font-weight: 900;
+}
+
+.quiz-option.is-correct {
+    border-color: var(--forest);
+    background: #e8f3e8;
+}
+
+.quiz-option.is-correct .quiz-option__mark {
+    color: var(--forest);
+}
+
+.quiz-option.is-wrong {
+    border-color: var(--gotcha);
+    background: #fbebe6;
+}
+
+.quiz-option.is-wrong .quiz-option__mark {
+    color: var(--gotcha);
+}
+
+.quiz-option.is-answer::after {
+    content: "正确答案";
+    display: none;
+    flex: none;
+    margin-left: 8px;
+    color: var(--forest);
+    font-size: 0.7rem;
+    font-weight: 800;
+    letter-spacing: 0.08em;
+}
+
+.quiz__feedback {
+    min-height: 1.5em;
+    margin: 12px 2px 0;
+    color: var(--forest);
+    font-size: 0.88rem;
+    font-weight: 700;
+}
+
+.quiz.is-wrong .quiz__feedback {
+    color: var(--gotcha);
+}
+
+.quiz__explanation,
+.quiz__explanation[hidden] {
+    margin-top: 10px;
+    padding: 10px 16px;
+    border-left: 3px solid var(--forest);
+    border-radius: 0 10px 10px 0;
+    background: #fff;
+}
+
+.quiz__explanation[hidden] {
+    display: none;
+}
+
+.quiz__explanation p {
+    margin: 6px 0;
+    font-size: 0.92rem;
+}
+
+/* --------------------------------- terms --------------------------------- */
+.term {
+    position: relative;
+    text-decoration: underline dotted;
+    text-decoration-color: var(--forest);
+    text-underline-offset: 3px;
+    cursor: help;
+    font-style: inherit;
+    font-weight: inherit;
+}
+
+.term:focus {
+    outline: 2px solid var(--forest);
+    outline-offset: 3px;
+    border-radius: 3px;
+}
+
+.term::after {
+    content: "专业定义：" attr(data-definition) "\A" "大白话：" attr(data-plain);
+    position: absolute;
+    top: calc(100% + 8px);
+    left: 0;
+    z-index: 30;
+    display: none;
+    width: max-content;
+    max-width: min(340px, 82vw);
+    padding: 12px 14px;
+    border-radius: 10px;
+    background: #203b32;
+    color: #f8f9f5;
+    box-shadow: 3px 3px 0 rgba(0, 0, 0, 0.2);
+    font-family: var(--sans);
+    font-size: 0.82rem;
+    font-style: normal;
+    font-weight: 400;
+    line-height: 1.65;
+    letter-spacing: 0;
+    text-align: left;
+    text-decoration: none;
+    white-space: pre-line;
+}
+
+.term:hover::after,
+.term:focus::after,
+.term.is-open::after {
+    display: block;
+}
+
+/* ------------------------------- glossary -------------------------------- */
+.glossary {
+    margin-top: 56px;
+    padding-top: 26px;
+    border-top: 2px solid var(--ink);
+}
+
+.glossary h2 {
+    margin: 0 0 16px;
+    font-size: 1.5rem;
+}
+
+.glossary__list {
+    display: grid;
+    gap: 12px;
+    margin: 0;
+}
+
+.glossary__item {
+    padding: 14px 18px;
+    border: 1px solid var(--line);
+    border-radius: 12px;
+    background: var(--paper-alt);
+    box-shadow: 2px 2px 0 rgba(32, 59, 50, 0.1);
+}
+
+.glossary__item dt {
+    font-family: var(--serif);
+    font-size: 1.06rem;
+    font-weight: 700;
+}
+
+.glossary__item dd {
+    margin: 6px 0 0;
+}
+
+.glossary__item p {
+    margin: 5px 0;
+    font-size: 0.92rem;
+    line-height: 1.7;
+}
+
+.glossary__label {
+    display: inline-block;
+    margin-right: 8px;
+    padding: 1px 7px;
+    border-radius: 4px;
+    background: var(--forest);
+    color: #fff;
+    font-size: 0.68rem;
+    font-weight: 700;
+    letter-spacing: 0.06em;
+    vertical-align: 2px;
+}
+
+/* --------------------------------- toc ----------------------------------- */
+.toc {
+    position: sticky;
+    top: 22px;
+    padding-top: 14px;
+    border-top: 2px solid var(--ink);
+}
+
+.toc__title {
+    margin: 0 0 12px;
+    color: var(--muted);
+    font-size: 0.68rem;
+    font-weight: 800;
+    letter-spacing: 0.18em;
+    text-transform: uppercase;
+}
+
+.toc__list {
+    margin: 0;
+    padding: 0;
+    list-style: none;
+    display: grid;
+    gap: 9px;
+}
+
+.toc a {
+    display: flex;
+    gap: 8px;
+    color: var(--ink);
+    font-size: 0.78rem;
+    line-height: 1.45;
+    text-decoration: none;
+    transition: color 120ms ease;
+}
+
+.toc a:hover,
+.toc a.is-current {
+    color: var(--forest);
+}
+
+.toc a.is-current .toc__text {
+    font-weight: 700;
+    text-decoration: underline;
+    text-decoration-color: var(--forest);
+    text-underline-offset: 3px;
+}
+
+.toc__no {
+    flex: none;
+    color: var(--forest);
+    font-variant-numeric: tabular-nums;
+    font-size: 0.7rem;
+    font-weight: 800;
+}
+
+.toc__text {
+    min-width: 0;
+    overflow-wrap: anywhere;
+}
+
+/* --------------------------------- footer -------------------------------- */
+.lesson-foot {
+    max-width: 986px;
+    margin: 56px auto 0;
+    padding-top: 18px;
+    border-top: 1px solid var(--line);
+    color: var(--muted);
+    font-size: 0.74rem;
+    line-height: 1.7;
+}
+
+.lesson-foot strong {
+    color: var(--ink);
+}
+
+/* -------------------------------- responsive ----------------------------- */
+@media (max-width: 980px) {
+    .layout {
+        grid-template-columns: minmax(0, 1fr);
+        row-gap: 30px;
+    }
+
+    .toc-col {
+        order: -1;
+    }
+
+    .toc {
+        position: static;
+        padding-bottom: 18px;
+        border-bottom: 1px solid var(--line);
+    }
+
+    .toc__list {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+}
+
+@media (max-width: 620px) {
+    .page {
+        padding: 0 18px 48px;
+    }
+
+    .lesson-head {
+        padding-top: 26px;
+    }
+
+    .outcomes {
+        padding: 22px 20px;
+    }
+
+    .block h2 {
+        font-size: 1.4rem;
+    }
+
+    .code-block__toolbar {
+        align-items: flex-start;
+    }
+
+    .toc__list {
+        grid-template-columns: minmax(0, 1fr);
+    }
+}
+
+/* --------------------------------- print --------------------------------- */
+@media print {
+    @page {
+        margin: 16mm 14mm;
+    }
+
+    html,
+    body {
+        background: #fff;
+        color: #111;
+        font-size: 11.5pt;
+        line-height: 1.65;
+    }
+
+    #readingProgress,
+    .print-btn,
+    .copy-btn,
+    .code-tabs,
+    .toc-col,
+    .lesson-foot .no-print {
+        display: none !important;
+    }
+
+    .page {
+        max-width: none;
+        padding: 0;
+    }
+
+    .lesson-head {
+        max-width: none;
+        padding-top: 0;
+    }
+
+    .layout {
+        display: block;
+    }
+
+    .lesson-head h1 {
+        font-size: 25pt;
+    }
+
+    a {
+        color: inherit;
+        text-decoration: none;
+    }
+
+    /* Show every variant panel and every quiz explanation in the handout. */
+    .code-panel[hidden] {
+        display: block !important;
+    }
+
+    .code-panel {
+        margin-bottom: 10px;
+        break-inside: avoid;
+    }
+
+    .quiz__explanation[hidden] {
+        display: block !important;
+    }
+
+    .quiz-option.is-answer::after {
+        display: inline !important;
+    }
+
+    .quiz-option__mark {
+        display: none !important;
+    }
+
+    .quiz__feedback {
+        display: none !important;
+    }
+
+    /* Inline term tooltips are replaced by the fully expanded glossary. */
+    .term {
+        text-decoration: none;
+        cursor: default;
+    }
+
+    .term::after {
+        display: none !important;
+    }
+
+    .glossary {
+        display: block !important;
+    }
+
+    .outcomes,
+    .callout,
+    .code-block pre,
+    .quiz,
+    .glossary__item {
+        -webkit-print-color-adjust: exact;
+        print-color-adjust: exact;
+    }
+
+    .outcomes,
+    .quiz,
+    .glossary__item,
+    .callout {
+        box-shadow: none;
+    }
+
+    .outcomes {
+        break-inside: avoid;
+    }
+
+    .block h2,
+    .block h3,
+    .block h4,
+    .glossary h2 {
+        break-after: avoid;
+    }
+
+    .quiz,
+    .callout,
+    .glossary__item {
+        break-inside: avoid;
+    }
+
+    .block--code .code-block {
+        break-inside: auto;
+    }
+
+    .block pre {
+        overflow: visible;
+    }
+}
+
+@media (prefers-reduced-motion: reduce) {
+    html {
+        scroll-behavior: auto;
+    }
+
+    *,
+    *::before,
+    *::after {
+        transition: none !important;
+        animation: none !important;
+    }
+}
+
+    </style>
+</head>
+<body data-gate="PASS" data-version-id="ver-7cc87e8937">
+<div id="readingProgress" aria-hidden="true"></div>
+
+<div class="page">
+    <header class="lesson-head">
+        <div class="lesson-head__top">
+            <p class="eyebrow">AI 互动式教学讲义</p>
+            <button type="button" class="print-btn" data-print>打印讲义</button>
+        </div>
+        <h1>单链表反转：用指针把链子接回去</h1>
+        <div class="meta">
+<span class="chip">第 2 版</span>
+<span class="chip">5 个教学块</span>
+<span class="chip">质量闸门通过</span>
+        </div>
+    </header>
+
+    <div class="layout">
+        <main class="main-col">
+            <section class="outcomes" aria-labelledby="outcomes-title">
+                <p class="outcomes__eyebrow">Learning outcomes</p>
+                <h2 id="outcomes-title">学完这一课，你将能够</h2>
+                <ul>
+<li>能用自己的话解释 prev / cur / next 三个指针的分工</li>
+<li>能独立预测循环结束后 total 的值并说明理由</li>
+                </ul>
+            </section>
+
+<section class="block block--intro" id="sec-1" data-block-id="blk_intro_01">
+<p class="block__eyebrow">课程导入 <span class="block__type">· INTRO</span></p>
+<h2>一、课程引入</h2>
+<div class="callout callout--tip">
+<h4>为什么要学习链表</h4>
+<p>先看 <strong>数组</strong> 的局限：插入元素需要移动大量数据，也要留意 <strong><span class="term" tabindex="0" role="note" data-definition="算法运行时间随输入规模增长的趋势" data-plain="像数包裹，包裹越多越慢">时间复杂度</span></strong>。</p>
+<ul>
+<li>数组：连续内存</li>
+<li>链表：<code>next</code> 指针串联</li>
+</ul>
+<blockquote>
+<p>本节用单链表反转串起指针操作。</p>
+</blockquote>
+</div>
+</section>
+<section class="block block--knowledge" id="sec-2" data-block-id="blk_kp_01">
+<p class="block__eyebrow">核心知识 <span class="block__type">· KNOWLEDGE</span></p>
+<h2>二、指针反转</h2>
+<div class="callout callout--gotcha">
+<h4>指针反转的三步口诀</h4>
+<p>每一步只做三件事：</p>
+<ol>
+<li>先保存 <code>next</code> 指针</li>
+<li>把 <code>cur.next</code> 指向 <code>prev</code></li>
+<li>推进 <code>prev</code> 与 <code>cur</code></li>
+</ol>
+<h5>常见坑</h5>
+<p>如果先改 <code>cur.next</code>，后面的节点就找不到了。</p>
+<pre><code class="language-java">ListNode next = cur.next;
+cur.next = prev;
+prev = cur;
+cur = next;</code></pre>
+</div>
+</section>
+<section class="block block--code" id="sec-3" data-block-id="blk_code_01">
+<p class="block__eyebrow">代码实验 <span class="block__type">· CODE</span></p>
+<h2>三、代码对照实验</h2>
+<p>先在草稿纸写出每一步的 <code>prev / cur / next</code> 三个指针。</p>
+<div class="code-block" data-code-block>
+<div class="code-block__toolbar">
+<div class="code-tabs" role="tablist" aria-label="代码版本">
+<button type="button" class="code-tab is-active" role="tab" aria-selected="true" data-code-tab="base">基础版本</button>
+<button type="button" class="code-tab" role="tab" aria-selected="false" data-code-tab="v0">步长改为 2</button>
+</div>
+<button type="button" class="copy-btn" data-copy-code>复制代码</button>
+</div>
+<div class="code-panel is-active" data-code-panel="base">
+<pre><code class="language-python">nums = [10, 20, 30]
+total = 0
+for n in nums:
+    total += n
+print(total)</code></pre>
+</div>
+<div class="code-panel" data-code-panel="v0" hidden>
+<pre><code class="language-python">nums = [10, 20, 30]
+total = 0
+<span class="code-line is-changed">for n in nums[::2]:</span>
+    total += n
+print(total)</code></pre>
+<p class="code-diff"><span class="code-diff__label">这次改了什么</span>第 3 行改为只取偶数下标元素</p>
+<p class="code-diff code-diff--note"><span class="code-diff__label">预期差异</span>只累加 10 和 30，输出 40，便于对比遍历范围对结果的影响。</p>
+</div>
+<div class="run-hint"><span class="run-hint__label">运行提示</span><code>python lesson.py</code></div>
+</div>
+</section>
+<section class="block block--exercise" id="sec-4" data-block-id="blk_quiz_01">
+<p class="block__eyebrow">预测自测 <span class="block__type">· EXERCISE</span></p>
+<h2>四、预测自测</h2>
+<div class="callout callout--gotcha">
+<p>先独立判断，再点击选项查看解析。</p>
+<div class="quiz" data-correct="B">
+<p class="quiz__question"><span class="term" tabindex="0" role="note" data-definition="重复执行一段代码直到条件不成立" data-plain="像绕操场跑圈">循环</span>结束后 total 的值是多少？</p>
+<div class="quiz__options" role="group" aria-label="自测选项">
+<button type="button" class="quiz-option" data-key="A"><span class="quiz-option__key">A</span><span class="quiz-option__text">60</span><span class="quiz-option__mark" aria-hidden="true"></span></button>
+<button type="button" class="quiz-option is-answer" data-key="B"><span class="quiz-option__key">B</span><span class="quiz-option__text">30</span><span class="quiz-option__mark" aria-hidden="true"></span></button>
+<button type="button" class="quiz-option" data-key="C"><span class="quiz-option__key">C</span><span class="quiz-option__text">10</span><span class="quiz-option__mark" aria-hidden="true"></span></button>
+</div>
+<p class="quiz__feedback" aria-live="polite"></p>
+<div class="quiz__explanation" hidden>
+<p><strong>正确答案：B</strong></p>
+<p><span class="term" tabindex="0" role="note" data-definition="重复执行一段代码直到条件不成立" data-plain="像绕操场跑圈">循环</span>会把 10、20、30 依次累加，因此 total 等于 30，答案是 B。</p>
+</div>
+</div>
+</div>
+</section>
+<section class="block block--summary" id="sec-5" data-block-id="blk_summary_01">
+<p class="block__eyebrow">课堂总结 <span class="block__type">· SUMMARY</span></p>
+<h2>五、本课总结</h2>
+<div class="callout callout--tip">
+<p><strong>一句话总结</strong>：先保存 <code>next</code>，再反转指针，最后推进 <code>prev</code> 与 <code>cur</code>。</p>
+</div>
+</section>
+
+
+<section class="glossary" id="glossary" aria-labelledby="glossary-title">
+<p class="block__eyebrow">术语表 <span class="block__type">· GLOSSARY</span></p>
+<h2 id="glossary-title">本课术语</h2>
+<dl class="glossary__list">
+<div class="glossary__item">
+<dt>时间复杂度</dt>
+<dd>
+<p><span class="glossary__label">专业定义</span>算法运行时间随输入规模增长的趋势</p>
+<p><span class="glossary__label">大白话</span>像数包裹，包裹越多越慢</p>
+</dd>
+</div>
+<div class="glossary__item">
+<dt>空间复杂度</dt>
+<dd>
+<p><span class="glossary__label">专业定义</span>算法运行额外占用内存随输入规模的变化</p>
+<p><span class="glossary__label">大白话</span>像背包还能塞多少东西</p>
+</dd>
+</div>
+<div class="glossary__item">
+<dt>链表</dt>
+<dd>
+<p><span class="glossary__label">专业定义</span>节点通过指针串联的线性数据结构</p>
+<p><span class="glossary__label">大白话</span>像寻宝图，每张纸条告诉你下一张在哪</p>
+</dd>
+</div>
+<div class="glossary__item">
+<dt>循环</dt>
+<dd>
+<p><span class="glossary__label">专业定义</span>重复执行一段代码直到条件不成立</p>
+<p><span class="glossary__label">大白话</span>像绕操场跑圈</p>
+</dd>
+</div>
+</dl>
+</section>
+
+        </main>
+
+        <aside class="toc-col" aria-label="本课目录">
+            <nav class="toc">
+                <p class="toc__title">本课目录</p>
+                <ol class="toc__list">
+<li><a href="#sec-1"><span class="toc__no">01</span><span class="toc__text">一、课程引入</span></a></li>
+<li><a href="#sec-2"><span class="toc__no">02</span><span class="toc__text">二、指针反转</span></a></li>
+<li><a href="#sec-3"><span class="toc__no">03</span><span class="toc__text">三、代码对照实验</span></a></li>
+<li><a href="#sec-4"><span class="toc__no">04</span><span class="toc__text">四、预测自测</span></a></li>
+<li><a href="#sec-5"><span class="toc__no">05</span><span class="toc__text">五、本课总结</span></a></li>
+<li><a href="#glossary"><span class="toc__no">06</span><span class="toc__text">本课术语</span></a></li>
+
+                </ol>
+            </nav>
+        </aside>
+    </div>
+
+    <footer class="lesson-foot">
+        <div><strong>AI 互动式教学智能体</strong> · 区块 4 课时版本管理与渲染导出</div>
+        <div>版本 ver-7cc87e8937 · 第 2 版 · 修订说明：离线示例：质量闸门与 lessons 级渲染内核</div>
+    </footer>
+</div>
+
+<script>
+/* Offline lesson interactions: no network, no external libraries. */
+(function () {
+    'use strict';
+
+    /* ---------------------- reading progress + print ---------------------- */
+    var progressBar = document.getElementById('readingProgress');
+
+    function updateProgress() {
+        var doc = document.documentElement;
+        var scrollTop = window.pageYOffset || doc.scrollTop || 0;
+        var scrollable = doc.scrollHeight - window.innerHeight;
+        var ratio = scrollable > 0 ? Math.min(1, Math.max(0, scrollTop / scrollable)) : 0;
+        if (progressBar) {
+            progressBar.style.width = (ratio * 100).toFixed(2) + '%';
+        }
+    }
+
+    window.addEventListener('scroll', updateProgress, { passive: true });
+    window.addEventListener('resize', updateProgress);
+    updateProgress();
+
+    var printButton = document.querySelector('[data-print]');
+    if (printButton) {
+        printButton.addEventListener('click', function () {
+            window.print();
+        });
+    }
+
+    /* ------------------------------- copy code ----------------------------- */
+    function fallbackCopy(text) {
+        var textarea = document.createElement('textarea');
+        textarea.value = text;
+        textarea.setAttribute('readonly', '');
+        textarea.style.position = 'fixed';
+        textarea.style.left = '-9999px';
+        document.body.appendChild(textarea);
+        textarea.select();
+        var copied = false;
+        try {
+            copied = document.execCommand('copy');
+        } catch (error) {
+            copied = false;
+        }
+        document.body.removeChild(textarea);
+        return copied;
+    }
+
+    function copyText(text, done) {
+        if (navigator.clipboard && window.isSecureContext) {
+            navigator.clipboard.writeText(text).then(function () {
+                done(true);
+            }, function () {
+                done(fallbackCopy(text));
+            });
+        } else {
+            done(fallbackCopy(text));
+        }
+    }
+
+    document.querySelectorAll('[data-code-block]').forEach(function (block) {
+        var button = block.querySelector('[data-copy-code]');
+        if (!button) {
+            return;
+        }
+        button.addEventListener('click', function () {
+            var panel = block.querySelector('.code-panel.is-active') || block.querySelector('.code-panel');
+            var code = panel ? panel.querySelector('code') : null;
+            var text = code ? code.textContent : '';
+            var original = button.textContent;
+            copyText(text, function (ok) {
+                button.textContent = ok ? '已复制' : '复制失败';
+                button.classList.toggle('is-done', ok);
+                window.setTimeout(function () {
+                    button.textContent = original;
+                    button.classList.remove('is-done');
+                }, 1600);
+            });
+        });
+    });
+
+    /* --------------------------- code variant tabs ------------------------- */
+    document.querySelectorAll('[data-code-block]').forEach(function (block) {
+        var tabs = block.querySelectorAll('[data-code-tab]');
+        var panels = block.querySelectorAll('[data-code-panel]');
+        tabs.forEach(function (tab) {
+            tab.addEventListener('click', function () {
+                var key = tab.getAttribute('data-code-tab');
+                tabs.forEach(function (candidate) {
+                    var active = candidate === tab;
+                    candidate.classList.toggle('is-active', active);
+                    candidate.setAttribute('aria-selected', active ? 'true' : 'false');
+                });
+                panels.forEach(function (panel) {
+                    var active = panel.getAttribute('data-code-panel') === key;
+                    panel.classList.toggle('is-active', active);
+                    if (active) {
+                        panel.removeAttribute('hidden');
+                    } else {
+                        panel.setAttribute('hidden', '');
+                    }
+                });
+            });
+        });
+    });
+
+    /* ------------------------------ quiz check ----------------------------- */
+    document.querySelectorAll('.quiz').forEach(function (quiz) {
+        var correct = quiz.getAttribute('data-correct') || '';
+        var feedback = quiz.querySelector('.quiz__feedback');
+        var explanation = quiz.querySelector('.quiz__explanation');
+        var options = quiz.querySelectorAll('.quiz-option');
+
+        options.forEach(function (option) {
+            option.addEventListener('click', function () {
+                var chosen = option.getAttribute('data-key') || '';
+                var ok = chosen === correct;
+
+                quiz.classList.toggle('is-correct', ok);
+                quiz.classList.toggle('is-wrong', !ok);
+                option.classList.toggle('is-correct', ok);
+                option.classList.toggle('is-wrong', !ok);
+
+                var mark = option.querySelector('.quiz-option__mark');
+                if (mark) {
+                    mark.textContent = ok ? '✓' : '✗';
+                }
+                if (feedback) {
+                    feedback.textContent = ok ? '✓ 回答正确！' : '✗ 再想一想，看看下面的解析。';
+                }
+                if (explanation) {
+                    explanation.hidden = false;
+                }
+                if (ok) {
+                    options.forEach(function (other) {
+                        if (other !== option && !other.classList.contains('is-wrong')) {
+                            other.disabled = true;
+                        }
+                    });
+                }
+            });
+        });
+    });
+
+    /* ------------------------------- terms --------------------------------- */
+    var terms = document.querySelectorAll('.term');
+
+    function closeTerms(except) {
+        terms.forEach(function (term) {
+            if (term !== except) {
+                term.classList.remove('is-open');
+            }
+        });
+    }
+
+    terms.forEach(function (term) {
+        term.addEventListener('click', function (event) {
+            event.stopPropagation();
+            var wasOpen = term.classList.contains('is-open');
+            closeTerms(term);
+            term.classList.toggle('is-open', !wasOpen);
+        });
+        term.addEventListener('keydown', function (event) {
+            if (event.key === 'Enter' || event.key === ' ') {
+                event.preventDefault();
+                term.click();
+            }
+        });
+    });
+
+    document.addEventListener('click', function () {
+        closeTerms(null);
+    });
+    document.addEventListener('keydown', function (event) {
+        if (event.key === 'Escape') {
+            closeTerms(null);
+        }
+    });
+
+    /* ----------------------------- TOC scrollspy --------------------------- */
+    var tocLinks = Array.prototype.slice.call(document.querySelectorAll('.toc a[href^="#"]'));
+    if (tocLinks.length && 'IntersectionObserver' in window) {
+        var linkById = {};
+        tocLinks.forEach(function (link) {
+            var id = link.getAttribute('href').slice(1);
+            var target = document.getElementById(id);
+            if (target) {
+                linkById[id] = link;
+            }
+        });
+        var observer = new IntersectionObserver(function (entries) {
+            entries.forEach(function (entry) {
+                if (!entry.isIntersecting) {
+                    return;
+                }
+                tocLinks.forEach(function (link) {
+                    link.classList.remove('is-current');
+                    link.removeAttribute('aria-current');
+                });
+                var current = linkById[entry.target.id];
+                if (current) {
+                    current.classList.add('is-current');
+                    current.setAttribute('aria-current', 'true');
+                }
+            });
+        }, { rootMargin: '-15% 0px -70% 0px', threshold: 0 });
+
+        Object.keys(linkById).forEach(function (id) {
+            observer.observe(document.getElementById(id));
+        });
+    }
+})();
+
+</script>
+</body>
+</html>
