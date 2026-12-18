@@ -141,6 +141,8 @@ class LessonHtmlRendererTest {
         assertTrue(html.contains("class=\"quiz-option\" data-key=\"A\""));
         assertTrue(html.contains("class=\"quiz-option is-answer\" data-key=\"B\""));
         assertTrue(html.contains("class=\"quiz-option\" data-key=\"C\""));
+        assertEquals(1, count(html, "class=\"quiz-option is-answer\""));
+        assertEquals(1, count(html, "data-key=\"B\""));
         assertTrue(html.contains("<span class=\"quiz-option__key\">B</span>"));
         assertTrue(html.contains("<span class=\"quiz-option__text\">30</span>"));
         assertTrue(html.contains("<p class=\"quiz__feedback\" aria-live=\"polite\"></p>"));
@@ -291,6 +293,32 @@ class LessonHtmlRendererTest {
         String failHtml = renderer.render(failing);
         assertTrue(failHtml.contains("data-gate=\"FAIL\""));
         assertTrue(failHtml.contains("<span class=\"chip\">质量闸门未通过 · 1 项</span>"));
+    }
+
+    @Test
+    void rendersEscapedCitationBadgesOnTheMatchingBlock() {
+        LessonBlockDTO base = TestLessons.knowledgeBlock();
+        LessonBlockDTO citedKnowledge = new LessonBlockDTO(
+                base.blockId(), base.blockType(), base.title(), base.markdownContent(),
+                base.codePayload(),
+                List.of("chunk-probe-428", "chunk-<script>window.__xss=9</script>"),
+                base.sectionLabel(), base.calloutType(), base.exercisePayload(), base.terms());
+        LessonCandidateDTO candidate = TestLessons.candidateWithBlocks(
+                TestLessons.replaceBlock(TestLessons.validBlocks(), 1, citedKnowledge));
+
+        String html = renderer.render(TestLessons.snapshotFor(candidate));
+        String lower = html.toLowerCase(Locale.ROOT);
+
+        assertTrue(html.contains("<footer class=\"citations\" aria-label=\"证据引用\">"));
+        assertTrue(html.contains("<span class=\"citations__label\">证据引用</span>"));
+        assertTrue(html.contains("<span class=\"citation\"><sup class=\"citation__no\">1</sup>"
+                + "<code class=\"citation__id\">chunk-probe-428</code></span>"));
+        assertTrue(html.contains("chunk-&lt;script&gt;window.__xss=9&lt;/script&gt;"));
+        assertFalse(html.contains("<script>window.__xss=9</script>"));
+        assertEquals(1, count(html, "chunk-probe-428"));
+        assertEquals(1, count(lower, "<script"));
+        assertTrue(html.indexOf("id=\"sec-2\"") < html.indexOf("chunk-probe-428"));
+        assertTrue(html.indexOf("chunk-probe-428") < html.indexOf("id=\"sec-3\""));
     }
 
     @Test

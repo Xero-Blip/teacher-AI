@@ -103,10 +103,15 @@ public class LessonQualityGateValidator {
             }
             return fail(TITLE_AND_OBJECTIVES, message, fixHint);
         }
-        if (objectiveCount < 2) {
-            // 学习目标不足允许以 WARN 留痕放行：兼容历史课时（仅 1 条目标）并让组长看到改进建议。
+        if (objectiveCount == 0) {
+            return fail(TITLE_AND_OBJECTIVES,
+                    "学习目标为空，至少需要 2 条有效学习目标",
+                    "补充至少 2 条非空、可观察、可评估的学习目标");
+        }
+        if (objectiveCount == 1) {
+            // 单条目标允许以 WARN 留痕放行：兼容历史课时，并让组长看到改进建议。
             return new QualityGateItemDTO(TITLE_AND_OBJECTIVES, "WARN",
-                    "学习目标至少 2 条（当前 " + objectiveCount + " 条）",
+                    "学习目标至少 2 条（当前 1 条）",
                     "补充至少 2 条可观察、可评估的学习目标");
         }
         return pass(TITLE_AND_OBJECTIVES,
@@ -156,10 +161,19 @@ public class LessonQualityGateValidator {
     private QualityGateItemDTO validateContent(LessonCandidateDTO candidate) {
         List<LessonBlockDTO> blocks = blocks(candidate);
         List<String> emptyBlocks = new ArrayList<>();
+        List<String> problems = new ArrayList<>();
+        List<String> hints = new ArrayList<>();
+        boolean hasKnowledge = false;
         int checked = 0;
         for (int i = 0; i < blocks.size(); i++) {
             LessonBlockDTO block = blocks.get(i);
-            if (block == null || block.blockType() == BlockType.CODE) {
+            if (block == null) {
+                continue;
+            }
+            if (block.blockType() == BlockType.KNOWLEDGE) {
+                hasKnowledge = true;
+            }
+            if (block.blockType() == BlockType.CODE) {
                 continue;
             }
             checked++;
@@ -169,14 +183,18 @@ public class LessonQualityGateValidator {
         }
 
         if (!emptyBlocks.isEmpty()) {
-            return fail(CONTENT_NON_EMPTY,
-                    "以下非 CODE 块缺少 markdownContent：" + join(emptyBlocks),
-                    "为 INTRO / KNOWLEDGE / EXERCISE / SUMMARY 块补充 Markdown 正文内容");
+            problems.add("以下非 CODE 块缺少 markdownContent：" + join(emptyBlocks));
+            hints.add("为 INTRO / KNOWLEDGE / EXERCISE / SUMMARY 块补充 Markdown 正文内容");
         }
-        if (checked == 0) {
-            return pass(CONTENT_NON_EMPTY, "未包含需要正文的非 CODE 块");
+        if (!hasKnowledge) {
+            problems.add("至少需要包含一个 KNOWLEDGE 知识点块");
+            hints.add("至少提供一个 blockType=KNOWLEDGE 且 markdownContent 非空的知识点块");
         }
-        return pass(CONTENT_NON_EMPTY, checked + " 个非 CODE 块均含 Markdown 正文");
+        if (!problems.isEmpty()) {
+            return fail(CONTENT_NON_EMPTY, join(problems), join(hints));
+        }
+        return pass(CONTENT_NON_EMPTY,
+                checked + " 个非 CODE 块均含 Markdown 正文，且包含 KNOWLEDGE 知识点块");
     }
 
     // ------------------------------------------------------------------
@@ -198,7 +216,16 @@ public class LessonQualityGateValidator {
             LessonBlockDTO block = codeBlocks.get(i);
             String label = label(block, i);
             CodePayloadDTO payload = block.codePayload();
-            if (payload == null || isBlank(payload.sourceCode())) {
+            if (payload == null) {
+                problems.add(label + " 缺少 codePayload（language 与 sourceCode 不可为空）");
+                hints.add(label + " 需提供非空 language 与 sourceCode");
+                continue;
+            }
+            if (isBlank(payload.language())) {
+                problems.add(label + " 缺少非空 language");
+                hints.add(label + " 需提供非空 language（如 python、java）");
+            }
+            if (isBlank(payload.sourceCode())) {
                 problems.add(label + " 缺少非空 sourceCode");
                 hints.add(label + " 需提供非空 sourceCode");
                 continue;
@@ -321,8 +348,19 @@ public class LessonQualityGateValidator {
                 if (option == null) {
                     problems.add(label + " 的第 " + (o + 1) + " 个选项为空");
                     hints.add(label + " 的每个选项都需包含 key 与 text");
-                } else if (!isBlank(option.key())) {
-                    optionKeys.add(option.key());
+                    continue;
+                }
+                String optionKey = option.key();
+                if (isBlank(optionKey)) {
+                    problems.add(label + " 的第 " + (o + 1) + " 个选项缺少 key");
+                    hints.add(label + " 的第 " + (o + 1) + " 个选项需提供非空 key");
+                } else if (!optionKeys.add(optionKey)) {
+                    problems.add(label + " 的选项 key 重复：\"" + optionKey + "\"");
+                    hints.add(label + " 的每个选项 key 必须唯一（重复值：\"" + optionKey + "\"）");
+                }
+                if (isBlank(option.text())) {
+                    problems.add(label + " 的第 " + (o + 1) + " 个选项缺少 text");
+                    hints.add(label + " 的第 " + (o + 1) + " 个选项需提供非空 text");
                 }
             }
 

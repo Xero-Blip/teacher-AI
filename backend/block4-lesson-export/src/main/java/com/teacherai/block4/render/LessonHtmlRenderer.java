@@ -126,7 +126,39 @@ public class LessonHtmlRenderer {
         if (callout != null) {
             body = "<div class=\"callout callout--" + callout + "\">\n" + body + "</div>\n";
         }
-        out.append(body).append("</section>\n");
+        out.append(body);
+        out.append(renderCitations(block.citedChunkIds()));
+        out.append("</section>\n");
+        return out.toString();
+    }
+
+    /**
+     * Renders the evidence citations owned by this block as escaped, numbered
+     * superscript badges. Citations are intentionally appended after term
+     * highlighting so chunk IDs are never rewritten as glossary terms.
+     */
+    private String renderCitations(List<String> citedChunkIds) {
+        if (citedChunkIds == null || citedChunkIds.isEmpty()) {
+            return "";
+        }
+        List<String> citations = citedChunkIds.stream()
+                .filter(Objects::nonNull)
+                .filter(id -> !id.isBlank())
+                .toList();
+        if (citations.isEmpty()) {
+            return "";
+        }
+        StringBuilder out = new StringBuilder();
+        out.append("<footer class=\"citations\" aria-label=\"证据引用\">\n")
+                .append("<span class=\"citations__label\">证据引用</span>\n");
+        for (int i = 0; i < citations.size(); i++) {
+            out.append("<span class=\"citation\"><sup class=\"citation__no\">")
+                    .append(i + 1)
+                    .append("</sup><code class=\"citation__id\">")
+                    .append(HtmlEscaper.escape(citations.get(i)))
+                    .append("</code></span>\n");
+        }
+        out.append("</footer>\n");
         return out.toString();
     }
 

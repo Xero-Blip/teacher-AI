@@ -305,4 +305,134 @@ class LessonQualityGateValidatorTest {
         assertEquals(0, LessonQualityGateValidator.lineCount(""));
         assertEquals(0, LessonQualityGateValidator.lineCount(null));
     }
+
+    @Test
+    void missingKnowledgeBlockFailsContentRule() {
+        LessonCandidateDTO candidate = TestLessons.candidateWithBlocks(List.of(TestLessons.introBlock()));
+
+        List<QualityGateItemDTO> items = validator.validate(candidate);
+        QualityGateItemDTO content = item(items, LessonQualityGateValidator.CONTENT_NON_EMPTY);
+        assertEquals("FAIL", content.status());
+        assertTrue(content.message().contains("KNOWLEDGE"));
+        assertTrue(content.fixHint().contains("KNOWLEDGE"));
+        assertTrue(validator.hasFailure(items));
+
+        BusinessException ex = assertThrows(BusinessException.class,
+                () -> validator.validateOrThrow(candidate));
+        assertEquals(ErrorCode.BAD_REQUEST, ex.getErrorCode());
+        assertTrue(ex.getMessage().contains("CONTENT_NON_EMPTY"));
+        assertTrue(ex.getMessage().contains("修复建议"));
+    }
+
+    @Test
+    void emptyOrBlankObjectivesFailWhileOneObjectiveRemainsWarn() {
+        for (List<String> objectives : List.<List<String>>of(List.of(), List.of("   ", ""))) {
+            LessonCandidateDTO candidate = TestLessons.candidateWithBlocksAndObjectives(
+                    TestLessons.validBlocks(), objectives);
+
+            QualityGateItemDTO title = item(
+                    validator.validate(candidate), LessonQualityGateValidator.TITLE_AND_OBJECTIVES);
+            assertEquals("FAIL", title.status());
+            assertTrue(title.message().contains("学习目标为空"));
+            assertTrue(title.fixHint().contains("学习目标"));
+
+            BusinessException ex = assertThrows(BusinessException.class,
+                    () -> validator.validateOrThrow(candidate));
+            assertEquals(ErrorCode.BAD_REQUEST, ex.getErrorCode());
+            assertTrue(ex.getMessage().contains("TITLE_AND_OBJECTIVES"));
+        }
+
+        LessonCandidateDTO one = TestLessons.candidateWithBlocksAndObjectives(
+                TestLessons.validBlocks(), List.of("唯一的一条学习目标"));
+        QualityGateItemDTO warn = item(
+                validator.validate(one), LessonQualityGateValidator.TITLE_AND_OBJECTIVES);
+        assertEquals("WARN", warn.status());
+        assertFalse(validator.hasFailure(validator.validate(one)));
+    }
+
+    @Test
+    void codeBlockWithBlankLanguageFails() {
+        CodePayloadDTO validPayload = TestLessons.codeBlock().codePayload();
+        for (String language : List.of("", "   ")) {
+            CodePayloadDTO blankLanguage = new CodePayloadDTO(
+                    language, TestLessons.BASE_CODE, validPayload.suggestedBreakpoints(),
+                    validPayload.variants(), validPayload.runCommandHint());
+            List<LessonBlockDTO> blocks = TestLessons.replaceBlock(
+                    TestLessons.validBlocks(), 2, TestLessons.codeBlockWithPayload(blankLanguage));
+
+            LessonCandidateDTO candidate = TestLessons.candidateWithBlocks(blocks);
+            QualityGateItemDTO code = item(
+                    validator.validate(candidate), LessonQualityGateValidator.CODE_AND_BREAKPOINT_VALID);
+            assertEquals("FAIL", code.status());
+            assertTrue(code.message().contains("language"));
+            assertTrue(code.fixHint().contains("language"));
+
+            BusinessException ex = assertThrows(BusinessException.class,
+                    () -> validator.validateOrThrow(candidate));
+            assertEquals(ErrorCode.BAD_REQUEST, ex.getErrorCode());
+            assertTrue(ex.getMessage().contains("CODE_AND_BREAKPOINT_VALID"));
+        }
+    }
+
+    @Test
+    void duplicateExerciseOptionKeysAreRejected() {
+        ExercisePayloadDTO duplicateKeys = new ExercisePayloadDTO(
+                "1 + 1 = ?",
+                List.of(new ExerciseOptionDTO("A", "2"), new ExerciseOptionDTO("A", "3")),
+                "A", "1 + 1 等于 2。", "先计算");
+        LessonCandidateDTO candidate = TestLessons.candidateWithBlocks(TestLessons.replaceBlock(
+                TestLessons.validBlocks(), 3, TestLessons.exerciseBlockWithPayload(duplicateKeys)));
+
+        QualityGateItemDTO exercise = item(
+                validator.validate(candidate), LessonQualityGateValidator.EXERCISE_COMPLETE);
+        assertEquals("FAIL", exercise.status());
+        assertTrue(exercise.message().contains("重复"));
+        assertTrue(exercise.message().contains("\"A\""));
+        assertTrue(exercise.fixHint().contains("唯一"));
+
+        BusinessException ex = assertThrows(BusinessException.class,
+                () -> validator.validateOrThrow(candidate));
+        assertTrue(ex.getMessage().contains("EXERCISE_COMPLETE"));
+    }
+
+    @Test
+    void blankExerciseOptionKeyAndTextAreRejected() {
+        ExercisePayloadDTO blankKey = new ExercisePayloadDTO(
+                "题目",
+                List.of(new ExerciseOptionDTO("  ", "2"), new ExerciseOptionDTO("B", "3")),
+                "B", "解析", "提示");
+        QualityGateItemDTO keyItem = item(
+                validator.validate(TestLessons.candidateWithBlocks(TestLessons.replaceBlock(
+                        TestLessons.validBlocks(), 3, TestLessons.exerciseBlockWithPayload(blankKey)))),
+                LessonQualityGateValidator.EXERCISE_COMPLETE);
+        assertEquals("FAIL", keyItem.status());
+        assertTrue(keyItem.message().contains("缺少 key"));
+        assertTrue(keyItem.fixHint().contains("非空 key"));
+
+        ExercisePayloadDTO blankText = new ExercisePayloadDTO(
+                "题目",
+                List.of(new ExerciseOptionDTO("A", "  "), new ExerciseOptionDTO("B", "3")),
+                "B", "解析", "提示");
+        QualityGateItemDTO textItem = item(
+                validator.validate(TestLessons.candidateWithBlocks(TestLessons.replaceBlock(
+                        TestLessons.validBlocks(), 3, TestLessons.exerciseBlockWithPayload(blankText)))),
+                LessonQualityGateValidator.EXERCISE_COMPLETE);
+        assertEquals("FAIL", textItem.status());
+        assertTrue(textItem.message().contains("缺少 text"));
+        assertTrue(textItem.fixHint().contains("非空 text"));
+    }
+
+    @Test
+    void wellFormedSingleChoiceExercisePasses() {
+        ExercisePayloadDTO singleChoice = new ExercisePayloadDTO(
+                "1 + 1 = ?",
+                List.of(new ExerciseOptionDTO("A", "2"), new ExerciseOptionDTO("B", "3")),
+                "A", "1 + 1 等于 2。", "先计算");
+        LessonCandidateDTO candidate = TestLessons.candidateWithBlocks(TestLessons.replaceBlock(
+                TestLessons.validBlocks(), 3, TestLessons.exerciseBlockWithPayload(singleChoice)));
+
+        List<QualityGateItemDTO> items = validator.validate(candidate);
+        assertEquals("PASS", item(items, LessonQualityGateValidator.EXERCISE_COMPLETE).status());
+        assertFalse(validator.hasFailure(items));
+    }
 }

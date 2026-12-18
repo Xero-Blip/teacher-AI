@@ -6,6 +6,9 @@ import com.teacherai.block4.validator.LessonQualityGateValidator;
 import com.teacherai.contract.common.BusinessException;
 import com.teacherai.contract.common.ErrorCode;
 import com.teacherai.contract.lesson.CodeBlockDTO;
+import com.teacherai.contract.lesson.CodePayloadDTO;
+import com.teacherai.contract.lesson.ExerciseOptionDTO;
+import com.teacherai.contract.lesson.ExercisePayloadDTO;
 import com.teacherai.contract.lesson.ExportFormat;
 import com.teacherai.contract.lesson.LessonBlockDTO;
 import com.teacherai.contract.lesson.LessonCandidateDTO;
@@ -347,6 +350,83 @@ class MockLessonVersionServiceTest {
                 () -> service.getCodeBlocks("ver-missing")).getErrorCode());
         assertNotEquals(0, service.createExport(commit.versionId(), ExportFormat.PPTX)
                 .exportId().length());
+    }
+
+    @Test
+    void previewAndHtmlExportBothPreserveEscapedBlockCitations() {
+        LessonBlockDTO base = TestLessons.knowledgeBlock();
+        LessonBlockDTO citedKnowledge = new LessonBlockDTO(
+                base.blockId(), base.blockType(), base.title(), base.markdownContent(),
+                base.codePayload(),
+                List.of("chunk-probe-428", "chunk-<script>window.__xss=9</script>"),
+                base.sectionLabel(), base.calloutType(), base.exercisePayload(), base.terms());
+        LessonCandidateDTO candidate = TestLessons.candidateWithBlocks(
+                TestLessons.replaceBlock(TestLessons.validBlocks(), 1, citedKnowledge));
+        VersionCommitResultDTO commit = service.commitAndRenderHtml(
+                "proj-citations", candidate, "引用角标保留");
+
+        String preview = service.renderPreviewHtml(commit.versionId());
+        LessonExportResponse export = service.createExport(commit.versionId(), ExportFormat.HTML);
+        MockLessonVersionService.ExportArtifact artifact = service.getExportArtifact(export.exportId());
+        String exported = new String(artifact.bytes(), StandardCharsets.UTF_8);
+
+        for (String html : List.of(preview, exported)) {
+            assertTrue(html.contains("chunk-probe-428"));
+            assertTrue(html.contains("<footer class=\"citations\" aria-label=\"证据引用\">"));
+            assertTrue(html.contains("chunk-&lt;script&gt;window.__xss=9&lt;/script&gt;"));
+            assertFalse(html.contains("<script>window.__xss=9</script>"));
+        }
+        assertArrayEquals(preview.getBytes(StandardCharsets.UTF_8), artifact.bytes());
+    }
+
+    @Test
+    void gateFailuresNeverCreateVersions() {
+        String projectId = "proj-gate-reject";
+        List<LessonVersionSummaryDTO> before = service.listProjectVersions(projectId);
+        assertEquals(1, before.size());
+        String latestBefore = before.get(0).versionId();
+
+        CodePayloadDTO validCode = TestLessons.codeBlock().codePayload();
+        CodePayloadDTO blankLanguage = new CodePayloadDTO(
+                "   ", validCode.sourceCode(), validCode.suggestedBreakpoints(),
+                validCode.variants(), validCode.runCommandHint());
+
+        assertCommitRejectedWithoutNewVersion(projectId, latestBefore,
+                TestLessons.candidateWithBlocks(List.of(TestLessons.introBlock())),
+                "CONTENT_NON_EMPTY", "KNOWLEDGE");
+        assertCommitRejectedWithoutNewVersion(projectId, latestBefore,
+                TestLessons.candidateWithBlocksAndObjectives(TestLessons.validBlocks(), List.of()),
+                "TITLE_AND_OBJECTIVES", "学习目标为空");
+        assertCommitRejectedWithoutNewVersion(projectId, latestBefore,
+                TestLessons.candidateWithBlocks(TestLessons.replaceBlock(
+                        TestLessons.validBlocks(), 2, TestLessons.codeBlockWithPayload(blankLanguage))),
+                "CODE_AND_BREAKPOINT_VALID", "language");
+
+        ExercisePayloadDTO duplicateKeys = new ExercisePayloadDTO(
+                "1 + 1 = ?",
+                List.of(new ExerciseOptionDTO("A", "2"), new ExerciseOptionDTO("A", "3")),
+                "A", "1 + 1 等于 2。", "先计算");
+        assertCommitRejectedWithoutNewVersion(projectId, latestBefore,
+                TestLessons.candidateWithBlocks(TestLessons.replaceBlock(
+                        TestLessons.validBlocks(), 3, TestLessons.exerciseBlockWithPayload(duplicateKeys))),
+                "EXERCISE_COMPLETE", "重复");
+    }
+
+    private void assertCommitRejectedWithoutNewVersion(
+            String projectId, String latestVersionIdBefore, LessonCandidateDTO candidate,
+            String expectedRule, String expectedMessagePart) {
+        BusinessException error = assertThrows(BusinessException.class,
+                () -> service.commitAndRenderHtml(projectId, candidate, "不应生成版本"));
+        assertEquals(ErrorCode.BAD_REQUEST, error.getErrorCode());
+        assertTrue(error.getMessage().contains(expectedRule));
+        assertTrue(error.getMessage().contains(expectedMessagePart));
+
+        Map<?, ?> detail = assertInstanceOf(Map.class, error.getDetail());
+        assertTrue(((List<?>) detail.get("failedRules")).contains(expectedRule));
+
+        List<LessonVersionSummaryDTO> after = service.listProjectVersions(projectId);
+        assertEquals(1, after.size());
+        assertEquals(latestVersionIdBefore, after.get(0).versionId());
     }
 
     private record CreateCall(String projectId, TaskType type, String message) {

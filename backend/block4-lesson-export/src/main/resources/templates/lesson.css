@@ -348,6 +348,49 @@ h1, h2, h3, h4, h5, h6 {
     font-style: italic;
 }
 
+/* ------------------------------- citations ------------------------------- */
+.citations {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px 10px;
+    margin-top: 18px;
+    padding-top: 10px;
+    border-top: 1px dashed var(--line);
+    color: var(--muted);
+    font-size: 0.78rem;
+}
+
+.citations__label {
+    color: var(--forest);
+    font-weight: 700;
+    letter-spacing: 0.08em;
+}
+
+.citation {
+    display: inline-flex;
+    align-items: baseline;
+    gap: 3px;
+}
+
+.citation__no {
+    color: var(--forest);
+    font-size: 0.68rem;
+    font-weight: 800;
+    line-height: 1;
+}
+
+.citations code.citation__id {
+    padding: 0.08em 0.45em;
+    border: 1px solid var(--line);
+    border-radius: 999px;
+    background: var(--paper-alt);
+    color: var(--ink);
+    font-family: var(--mono);
+    font-size: 0.72rem;
+    overflow-wrap: anywhere;
+}
+
 /* -------------------------------- callouts ------------------------------- */
 .callout {
     margin: 18px 0;

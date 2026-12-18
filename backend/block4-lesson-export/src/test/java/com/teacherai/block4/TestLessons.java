@@ -218,6 +218,22 @@ public final class TestLessons {
         return List.copyOf(copy);
     }
 
+    public static LessonBlockDTO codeBlockWithPayload(CodePayloadDTO payload) {
+        LessonBlockDTO base = codeBlock();
+        return new LessonBlockDTO(
+                base.blockId(), base.blockType(), base.title(), base.markdownContent(),
+                payload, base.citedChunkIds(), base.sectionLabel(), base.calloutType(),
+                base.exercisePayload(), base.terms());
+    }
+
+    public static LessonBlockDTO exerciseBlockWithPayload(ExercisePayloadDTO payload) {
+        LessonBlockDTO base = exerciseBlock();
+        return new LessonBlockDTO(
+                base.blockId(), base.blockType(), base.title(), base.markdownContent(),
+                base.codePayload(), base.citedChunkIds(), base.sectionLabel(), base.calloutType(),
+                payload, base.terms());
+    }
+
     public static List<LessonBlockDTO> blocksWithoutCitations() {
         return validBlocks().stream()
                 .map(block -> new LessonBlockDTO(
