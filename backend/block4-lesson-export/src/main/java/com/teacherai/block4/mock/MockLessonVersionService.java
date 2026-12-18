@@ -1,5 +1,7 @@
 package com.teacherai.block4.mock;
 
+import com.teacherai.block4.render.LessonHtmlRenderer;
+import com.teacherai.block4.validator.LessonQualityGateValidator;
 import com.teacherai.contract.common.BusinessException;
 import com.teacherai.contract.common.ErrorCode;
 import com.teacherai.contract.common.IdGenerator;
@@ -16,6 +18,8 @@ import com.teacherai.contract.lesson.LessonSnapshotDTO;
 import com.teacherai.contract.lesson.LessonVersionService;
 import com.teacherai.contract.lesson.LessonVersionSummaryDTO;
 import com.teacherai.contract.lesson.PatchMode;
+import com.teacherai.contract.lesson.QualityGateItemDTO;
+import com.teacherai.contract.lesson.TermGlossDTO;
 import com.teacherai.contract.lesson.ValidationResultDTO;
 import com.teacherai.contract.lesson.VersionCommitResultDTO;
 import com.teacherai.contract.task.TaskEventPublisher;
@@ -28,6 +32,7 @@ import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -37,7 +42,7 @@ import java.util.concurrent.CopyOnWriteArrayList;
 /**
  * 区块 4 Mock 版本管理与导出核心服务：同时实现 {@link LessonVersionService} 与 {@link LessonCodeQueryService}。
  *
- * <p>核心能力拆分清晰：规则校验委托 {@link MockLessonValidator}，HTML 渲染委托 {@link MockLessonHtmlRenderer}，
+ * <p>核心能力拆分清晰：质量闸门委托 {@link LessonQualityGateValidator}，HTML 渲染委托 {@link LessonHtmlRenderer}，
  * 本类聚焦不可变版本快照（v1 -> v2）、40901 基准版本乐观锁检测、块级无损补丁与导出产物管理。</p>
  */
 @Service
@@ -45,29 +50,36 @@ import java.util.concurrent.CopyOnWriteArrayList;
 public class MockLessonVersionService implements LessonVersionService, LessonCodeQueryService {
 
     private final TaskEventPublisher taskEventPublisher;
-    private final MockLessonValidator validator;
-    private final MockLessonHtmlRenderer htmlRenderer;
+    private final LessonQualityGateValidator qualityGateValidator;
+    private final LessonHtmlRenderer htmlRenderer;
 
     private final ConcurrentHashMap<String, CopyOnWriteArrayList<LessonSnapshotDTO>> versionsByProject = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, LessonSnapshotDTO> versionById = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, ExportArtifact> exports = new ConcurrentHashMap<>();
 
     public MockLessonVersionService(TaskEventPublisher taskEventPublisher,
-                                    MockLessonValidator validator,
-                                    MockLessonHtmlRenderer htmlRenderer) {
+                                    LessonQualityGateValidator qualityGateValidator,
+                                    LessonHtmlRenderer htmlRenderer) {
         this.taskEventPublisher = taskEventPublisher;
-        this.validator = validator;
+        this.qualityGateValidator = qualityGateValidator;
         this.htmlRenderer = htmlRenderer;
     }
 
     @Override
     public ValidationResultDTO validateCandidate(LessonCandidateDTO candidate) {
-        return validator.validate(candidate);
+        List<QualityGateItemDTO> items = qualityGateValidator.validate(candidate);
+        List<String> errors = items.stream()
+                .filter(item -> "FAIL".equals(item.status()))
+                .map(item -> item.ruleId() + ": " + item.message()
+                        + (item.fixHint() == null || item.fixHint().isBlank()
+                        ? "" : "（修复建议：" + item.fixHint() + "）"))
+                .toList();
+        return errors.isEmpty() ? ValidationResultDTO.ok() : ValidationResultDTO.fail(errors);
     }
 
     @Override
     public synchronized VersionCommitResultDTO commitAndRenderHtml(String projectId, LessonCandidateDTO candidate, String commitNote) {
-        return commitSnapshot(projectId, candidate, commitNote, null, null);
+        return commitSnapshot(projectId, candidate, commitNote);
     }
 
     public List<LessonVersionSummaryDTO> listProjectVersions(String projectId) {
@@ -134,8 +146,7 @@ public class MockLessonVersionService implements LessonVersionService, LessonCod
                 base.title(), base.learningObjectives(), "大二计算机专业", 45, updatedBlocks
         );
         return commitSnapshot(base.projectId(), nextCandidate,
-                "局部修改块 [" + req.blockId() + "] (" + req.mode() + ")",
-                base.glossary(), base.qualityGate());
+                "局部修改块 [" + req.blockId() + "] (" + req.mode() + ")");
     }
 
     public String renderPreviewHtml(String versionId) {
@@ -196,13 +207,9 @@ public class MockLessonVersionService implements LessonVersionService, LessonCod
 
     private VersionCommitResultDTO commitSnapshot(String projectId,
                                                   LessonCandidateDTO candidate,
-                                                  String commitNote,
-                                                  List<com.teacherai.contract.lesson.TermGlossDTO> glossary,
-                                                  List<com.teacherai.contract.lesson.QualityGateItemDTO> qualityGate) {
-        ValidationResultDTO validation = validator.validate(candidate);
-        if (!validation.valid()) {
-            throw new BusinessException(ErrorCode.BAD_REQUEST, "课时校验不通过: " + String.join("; ", validation.errors()));
-        }
+                                                  String commitNote) {
+        List<QualityGateItemDTO> qualityGate = qualityGateValidator.validateOrThrow(candidate);
+        List<TermGlossDTO> glossary = aggregateGlossary(candidate.blocks());
         CopyOnWriteArrayList<LessonSnapshotDTO> list = ensureProjectSeed(projectId);
         LessonSnapshotDTO latest = list.isEmpty() ? null : list.get(list.size() - 1);
         int nextNo = latest == null ? 1 : latest.versionNo() + 1;
@@ -216,7 +223,7 @@ public class MockLessonVersionService implements LessonVersionService, LessonCod
                 versionId, projectId, lessonId, nextNo, parentId,
                 candidate.title(),
                 candidate.learningObjectives() == null ? List.of() : candidate.learningObjectives(),
-                candidate.blocks(),
+                candidate.blocks() == null ? List.of() : candidate.blocks(),
                 previewUrl,
                 commitNote == null ? "提交新版本 v" + nextNo : commitNote,
                 now,
@@ -241,33 +248,78 @@ public class MockLessonVersionService implements LessonVersionService, LessonCod
                         print(f"step {i}: val={val}, total={total}")
                     print("final total =", total)
                     """.strip();
+            String title = "数据结构：单链表原理与遍历演示（初始示例版）";
+            List<String> objectives = List.of(
+                    "理解单链表结点的指针串联机制",
+                    "掌握链表遍历与累加调试方法"
+            );
+            List<LessonBlockDTO> blocks = List.of(
+                    new LessonBlockDTO("blk_intro_01", BlockType.INTRO, "一、课堂导入",
+                            "通过动态内存分配案例引入链式存储结构，对比数组与链表的适用场景。", null, List.of("chunk-demo-01")),
+                    new LessonBlockDTO("blk_kp_01", BlockType.KNOWLEDGE, "二、单链表核心操作",
+                            "单链表插入结点时务必遵守先连后继、再改前驱的原则（s.next = p.next; p.next = s），防止断链。", null, List.of("chunk-demo-02")),
+                    new LessonBlockDTO("blk_code_01", BlockType.CODE, "三、Python 累加遍历代码互动",
+                            "请在「代码互动调试」标签页中点击第 3~4 行设置断点并单步观察 i、val、total 变量变化。",
+                            new CodePayloadDTO("python", pyCode), List.of("chunk-demo-03")),
+                    new LessonBlockDTO("blk_summary_01", BlockType.SUMMARY, "四、课堂总结",
+                            "回顾单链表时间复杂度：随机访问 O(n)，已知位置插删 O(1)。", null, List.of("chunk-demo-03"))
+            );
+            List<QualityGateItemDTO> seedGate = qualityGateValidator.validate(
+                    new LessonCandidateDTO(title, objectives, null, null, blocks));
             LessonSnapshotDTO v1 = new LessonSnapshotDTO(
                     versionId,
                     pid,
                     "lesson-" + pid,
                     1,
                     null,
-                    "数据结构：单链表原理与遍历演示（初始示例版）",
-                    List.of("理解单链表结点的指针串联机制", "掌握链表遍历与累加调试方法"),
-                    List.of(
-                            new LessonBlockDTO("blk_intro_01", BlockType.INTRO, "一、课堂导入",
-                                    "通过动态内存分配案例引入链式存储结构，对比数组与链表的适用场景。", null, List.of("chunk-demo-01")),
-                            new LessonBlockDTO("blk_kp_01", BlockType.KNOWLEDGE, "二、单链表核心操作",
-                                    "单链表插入结点时务必遵守先连后继、再改前驱的原则（s.next = p.next; p.next = s），防止断链。", null, List.of("chunk-demo-02")),
-                            new LessonBlockDTO("blk_code_01", BlockType.CODE, "三、Python 累加遍历代码互动",
-                                    "请在「代码互动调试」标签页中点击第 3~4 行设置断点并单步观察 i、val、total 变量变化。",
-                                    new CodePayloadDTO("python", pyCode), List.of("chunk-demo-03")),
-                            new LessonBlockDTO("blk_summary_01", BlockType.SUMMARY, "四、课堂总结",
-                                    "回顾单链表时间复杂度：随机访问 O(n)，已知位置插删 O(1)。", null, List.of("chunk-demo-03"))
-                    ),
+                    title,
+                    objectives,
+                    blocks,
                     "/api/versions/" + versionId + "/preview",
                     "初始化示例版本 v1",
-                    Instant.now()
+                    Instant.now(),
+                    aggregateGlossary(blocks),
+                    seedGate
             );
             list.add(v1);
             versionById.put(versionId, v1);
             return list;
         });
+    }
+
+    /**
+     * Merges the terms declared on all blocks into one ordered, de-duplicated
+     * glossary. The first non-blank definition for each term wins.
+     */
+    private static List<TermGlossDTO> aggregateGlossary(List<LessonBlockDTO> blocks) {
+        if (blocks == null || blocks.isEmpty()) {
+            return List.of();
+        }
+        Map<String, TermGlossDTO> merged = new LinkedHashMap<>();
+        for (LessonBlockDTO block : blocks) {
+            if (block == null || block.terms() == null) {
+                continue;
+            }
+            for (TermGlossDTO term : block.terms()) {
+                if (term == null || isBlank(term.term())) {
+                    continue;
+                }
+                String key = term.term().trim();
+                TermGlossDTO existing = merged.get(key);
+                if (existing == null) {
+                    merged.put(key, new TermGlossDTO(key, term.formalDef(), term.plainAnalogy()));
+                } else {
+                    String formalDef = isBlank(existing.formalDef()) ? term.formalDef() : existing.formalDef();
+                    String plainAnalogy = isBlank(existing.plainAnalogy()) ? term.plainAnalogy() : existing.plainAnalogy();
+                    merged.put(key, new TermGlossDTO(key, formalDef, plainAnalogy));
+                }
+            }
+        }
+        return List.copyOf(merged.values());
+    }
+
+    private static boolean isBlank(String value) {
+        return value == null || value.isBlank();
     }
 
     public record ExportArtifact(String fileName, String contentType, byte[] bytes) {
