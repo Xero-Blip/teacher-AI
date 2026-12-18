@@ -120,7 +120,7 @@ public class MockLessonVersionService implements LessonVersionService, LessonCod
                 found = true;
                 String newMarkdown = req.mode() == PatchMode.MANUAL
                         ? req.instructionOrContent()
-                        : b.markdownContent() + "\n\n> [AI 局部补丁优化] " + req.instructionOrContent();
+                        : appendAiPatchNote(b.markdownContent(), req.instructionOrContent());
                 // 完整保留互动课时扩展字段（sectionLabel / calloutType / exercisePayload / terms），避免局部修订丢失元数据
                 updatedBlocks.add(new LessonBlockDTO(
                         b.blockId(),
@@ -316,6 +316,11 @@ public class MockLessonVersionService implements LessonVersionService, LessonCod
             }
         }
         return List.copyOf(merged.values());
+    }
+
+    private static String appendAiPatchNote(String existing, String instruction) {
+        String note = "> [AI 局部补丁优化] " + instruction;
+        return isBlank(existing) ? note : existing + "\n\n" + note;
     }
 
     private static boolean isBlank(String value) {

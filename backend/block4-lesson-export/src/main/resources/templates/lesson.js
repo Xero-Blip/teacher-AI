@@ -62,17 +62,22 @@
         if (!button) {
             return;
         }
+        var original = button.textContent;
+        var resetTimer = null;
         button.addEventListener('click', function () {
             var panel = block.querySelector('.code-panel.is-active') || block.querySelector('.code-panel');
             var code = panel ? panel.querySelector('code') : null;
             var text = code ? code.textContent : '';
-            var original = button.textContent;
             copyText(text, function (ok) {
                 button.textContent = ok ? '已复制' : '复制失败';
                 button.classList.toggle('is-done', ok);
-                window.setTimeout(function () {
+                if (resetTimer !== null) {
+                    window.clearTimeout(resetTimer);
+                }
+                resetTimer = window.setTimeout(function () {
                     button.textContent = original;
                     button.classList.remove('is-done');
+                    resetTimer = null;
                 }, 1600);
             });
         });
@@ -132,7 +137,7 @@
                 }
                 if (ok) {
                     options.forEach(function (other) {
-                        if (other !== option && !other.classList.contains('is-wrong')) {
+                        if (other !== option) {
                             other.disabled = true;
                         }
                     });
@@ -148,6 +153,7 @@
         terms.forEach(function (term) {
             if (term !== except) {
                 term.classList.remove('is-open');
+                term.setAttribute('aria-expanded', 'false');
             }
         });
     }
@@ -155,15 +161,10 @@
     terms.forEach(function (term) {
         term.addEventListener('click', function (event) {
             event.stopPropagation();
-            var wasOpen = term.classList.contains('is-open');
+            var nextOpen = !term.classList.contains('is-open');
             closeTerms(term);
-            term.classList.toggle('is-open', !wasOpen);
-        });
-        term.addEventListener('keydown', function (event) {
-            if (event.key === 'Enter' || event.key === ' ') {
-                event.preventDefault();
-                term.click();
-            }
+            term.classList.toggle('is-open', nextOpen);
+            term.setAttribute('aria-expanded', nextOpen ? 'true' : 'false');
         });
     });
 

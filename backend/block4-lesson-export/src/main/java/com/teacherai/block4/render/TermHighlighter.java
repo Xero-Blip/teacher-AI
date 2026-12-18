@@ -15,8 +15,8 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /**
- * Wraps glossary terms found in rendered HTML text nodes with
- * {@code span.term} elements. Tags, code blocks and existing headings are never
+ * Wraps glossary terms found in rendered HTML text nodes with native
+ * {@code button.term} elements. Tags, code blocks and existing headings are never
  * touched; longest term wins at each position and HTML entities are skipped as
  * indivisible units so a term like "amp" can never split {@code &amp;}.
  */
@@ -40,7 +40,7 @@ public final class TermHighlighter {
             if (term == null || term.term() == null || term.term().isBlank()) {
                 continue;
             }
-            String escapedTerm = HtmlEscaper.escape(term.term());
+            String escapedTerm = HtmlEscaper.escape(term.term().trim());
             if (!escapedTerm.isEmpty()) {
                 byEscapedTerm.putIfAbsent(escapedTerm, term);
             }
@@ -122,13 +122,13 @@ public final class TermHighlighter {
                     ? "—" : term.formalDef();
             String plain = term.plainAnalogy() == null || term.plainAnalogy().isBlank()
                     ? "—" : term.plainAnalogy();
-            out.append("<span class=\"term\" tabindex=\"0\" role=\"note\" data-definition=\"")
+            out.append("<button type=\"button\" class=\"term\" aria-expanded=\"false\" data-definition=\"")
                     .append(HtmlEscaper.escapeAttribute(definition))
                     .append("\" data-plain=\"")
                     .append(HtmlEscaper.escapeAttribute(plain))
                     .append("\">")
                     .append(matched)
-                    .append("</span>");
+                    .append("</button>");
             i += matched.length();
         }
         return out.toString();

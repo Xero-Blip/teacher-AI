@@ -356,6 +356,49 @@ h1, h2, h3, h4, h5, h6 {
     font-style: italic;
 }
 
+/* ------------------------------- citations ------------------------------- */
+.citations {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px 10px;
+    margin-top: 18px;
+    padding-top: 10px;
+    border-top: 1px dashed var(--line);
+    color: var(--muted);
+    font-size: 0.78rem;
+}
+
+.citations__label {
+    color: var(--forest);
+    font-weight: 700;
+    letter-spacing: 0.08em;
+}
+
+.citation {
+    display: inline-flex;
+    align-items: baseline;
+    gap: 3px;
+}
+
+.citation__no {
+    color: var(--forest);
+    font-size: 0.68rem;
+    font-weight: 800;
+    line-height: 1;
+}
+
+.citations code.citation__id {
+    padding: 0.08em 0.45em;
+    border: 1px solid var(--line);
+    border-radius: 999px;
+    background: var(--paper-alt);
+    color: var(--ink);
+    font-family: var(--mono);
+    font-size: 0.72rem;
+    overflow-wrap: anywhere;
+}
+
 /* -------------------------------- callouts ------------------------------- */
 .callout {
     margin: 18px 0;
@@ -650,12 +693,23 @@ h1, h2, h3, h4, h5, h6 {
 /* --------------------------------- terms --------------------------------- */
 .term {
     position: relative;
+    display: inline;
+    margin: 0;
+    padding: 0;
+    border: 0;
+    background: transparent;
+    color: inherit;
+    font: inherit;
+    line-height: inherit;
+    letter-spacing: inherit;
+    text-align: inherit;
+    vertical-align: baseline;
     text-decoration: underline dotted;
     text-decoration-color: var(--forest);
     text-underline-offset: 3px;
     cursor: help;
-    font-style: inherit;
-    font-weight: inherit;
+    -webkit-appearance: none;
+    appearance: none;
 }
 
 .term:focus {
@@ -1016,7 +1070,7 @@ h1, h2, h3, h4, h5, h6 {
 
     </style>
 </head>
-<body data-gate="PASS" data-version-id="ver-7cc87e8937">
+<body data-gate="PASS" data-version-id="ver-caddb6b6d3">
 <div id="readingProgress" aria-hidden="true"></div>
 
 <div class="page">
@@ -1049,7 +1103,7 @@ h1, h2, h3, h4, h5, h6 {
 <h2>一、课程引入</h2>
 <div class="callout callout--tip">
 <h4>为什么要学习链表</h4>
-<p>先看 <strong>数组</strong> 的局限：插入元素需要移动大量数据，也要留意 <strong><span class="term" tabindex="0" role="note" data-definition="算法运行时间随输入规模增长的趋势" data-plain="像数包裹，包裹越多越慢">时间复杂度</span></strong>。</p>
+<p>先看 <strong>数组</strong> 的局限：插入元素需要移动大量数据，也要留意 <strong><button type="button" class="term" aria-expanded="false" data-definition="算法运行时间随输入规模增长的趋势" data-plain="像数包裹，包裹越多越慢">时间复杂度</button></strong>。</p>
 <ul>
 <li>数组：连续内存</li>
 <li>链表：<code>next</code> 指针串联</li>
@@ -1058,6 +1112,10 @@ h1, h2, h3, h4, h5, h6 {
 <p>本节用单链表反转串起指针操作。</p>
 </blockquote>
 </div>
+<footer class="citations" aria-label="证据引用">
+<span class="citations__label">证据引用</span>
+<span class="citation"><sup class="citation__no">1</sup><code class="citation__id">chunk-1</code></span>
+</footer>
 </section>
 <section class="block block--knowledge" id="sec-2" data-block-id="blk_kp_01">
 <p class="block__eyebrow">核心知识 <span class="block__type">· KNOWLEDGE</span></p>
@@ -1077,6 +1135,10 @@ cur.next = prev;
 prev = cur;
 cur = next;</code></pre>
 </div>
+<footer class="citations" aria-label="证据引用">
+<span class="citations__label">证据引用</span>
+<span class="citation"><sup class="citation__no">1</sup><code class="citation__id">chunk-2</code></span>
+</footer>
 </section>
 <section class="block block--code" id="sec-3" data-block-id="blk_code_01">
 <p class="block__eyebrow">代码实验 <span class="block__type">· CODE</span></p>
@@ -1108,6 +1170,10 @@ print(total)</code></pre>
 </div>
 <div class="run-hint"><span class="run-hint__label">运行提示</span><code>python lesson.py</code></div>
 </div>
+<footer class="citations" aria-label="证据引用">
+<span class="citations__label">证据引用</span>
+<span class="citation"><sup class="citation__no">1</sup><code class="citation__id">chunk-3</code></span>
+</footer>
 </section>
 <section class="block block--exercise" id="sec-4" data-block-id="blk_quiz_01">
 <p class="block__eyebrow">预测自测 <span class="block__type">· EXERCISE</span></p>
@@ -1115,19 +1181,23 @@ print(total)</code></pre>
 <div class="callout callout--gotcha">
 <p>先独立判断，再点击选项查看解析。</p>
 <div class="quiz" data-correct="B">
-<p class="quiz__question"><span class="term" tabindex="0" role="note" data-definition="重复执行一段代码直到条件不成立" data-plain="像绕操场跑圈">循环</span>结束后 total 的值是多少？</p>
+<p class="quiz__question"><button type="button" class="term" aria-expanded="false" data-definition="重复执行一段代码直到条件不成立" data-plain="像绕操场跑圈">循环</button>结束后 total 的值是多少？</p>
 <div class="quiz__options" role="group" aria-label="自测选项">
-<button type="button" class="quiz-option" data-key="A"><span class="quiz-option__key">A</span><span class="quiz-option__text">60</span><span class="quiz-option__mark" aria-hidden="true"></span></button>
-<button type="button" class="quiz-option is-answer" data-key="B"><span class="quiz-option__key">B</span><span class="quiz-option__text">30</span><span class="quiz-option__mark" aria-hidden="true"></span></button>
+<button type="button" class="quiz-option" data-key="A"><span class="quiz-option__key">A</span><span class="quiz-option__text">30</span><span class="quiz-option__mark" aria-hidden="true"></span></button>
+<button type="button" class="quiz-option is-answer" data-key="B"><span class="quiz-option__key">B</span><span class="quiz-option__text">60</span><span class="quiz-option__mark" aria-hidden="true"></span></button>
 <button type="button" class="quiz-option" data-key="C"><span class="quiz-option__key">C</span><span class="quiz-option__text">10</span><span class="quiz-option__mark" aria-hidden="true"></span></button>
 </div>
 <p class="quiz__feedback" aria-live="polite"></p>
 <div class="quiz__explanation" hidden>
 <p><strong>正确答案：B</strong></p>
-<p><span class="term" tabindex="0" role="note" data-definition="重复执行一段代码直到条件不成立" data-plain="像绕操场跑圈">循环</span>会把 10、20、30 依次累加，因此 total 等于 30，答案是 B。</p>
+<p><button type="button" class="term" aria-expanded="false" data-definition="重复执行一段代码直到条件不成立" data-plain="像绕操场跑圈">循环</button>会把 10、20、30 依次累加，因此 total 等于 60，答案是 B。</p>
 </div>
 </div>
 </div>
+<footer class="citations" aria-label="证据引用">
+<span class="citations__label">证据引用</span>
+<span class="citation"><sup class="citation__no">1</sup><code class="citation__id">chunk-3</code></span>
+</footer>
 </section>
 <section class="block block--summary" id="sec-5" data-block-id="blk_summary_01">
 <p class="block__eyebrow">课堂总结 <span class="block__type">· SUMMARY</span></p>
@@ -1135,6 +1205,10 @@ print(total)</code></pre>
 <div class="callout callout--tip">
 <p><strong>一句话总结</strong>：先保存 <code>next</code>，再反转指针，最后推进 <code>prev</code> 与 <code>cur</code>。</p>
 </div>
+<footer class="citations" aria-label="证据引用">
+<span class="citations__label">证据引用</span>
+<span class="citation"><sup class="citation__no">1</sup><code class="citation__id">chunk-4</code></span>
+</footer>
 </section>
 
 
@@ -1193,7 +1267,7 @@ print(total)</code></pre>
 
     <footer class="lesson-foot">
         <div><strong>AI 互动式教学智能体</strong> · 区块 4 课时版本管理与渲染导出</div>
-        <div>版本 ver-7cc87e8937 · 第 2 版 · 修订说明：离线示例：质量闸门与 lessons 级渲染内核</div>
+        <div>版本 ver-caddb6b6d3 · 第 2 版 · 修订说明：离线示例：质量闸门与 lessons 级渲染内核</div>
     </footer>
 </div>
 
@@ -1262,17 +1336,22 @@ print(total)</code></pre>
         if (!button) {
             return;
         }
+        var original = button.textContent;
+        var resetTimer = null;
         button.addEventListener('click', function () {
             var panel = block.querySelector('.code-panel.is-active') || block.querySelector('.code-panel');
             var code = panel ? panel.querySelector('code') : null;
             var text = code ? code.textContent : '';
-            var original = button.textContent;
             copyText(text, function (ok) {
                 button.textContent = ok ? '已复制' : '复制失败';
                 button.classList.toggle('is-done', ok);
-                window.setTimeout(function () {
+                if (resetTimer !== null) {
+                    window.clearTimeout(resetTimer);
+                }
+                resetTimer = window.setTimeout(function () {
                     button.textContent = original;
                     button.classList.remove('is-done');
+                    resetTimer = null;
                 }, 1600);
             });
         });
@@ -1332,7 +1411,7 @@ print(total)</code></pre>
                 }
                 if (ok) {
                     options.forEach(function (other) {
-                        if (other !== option && !other.classList.contains('is-wrong')) {
+                        if (other !== option) {
                             other.disabled = true;
                         }
                     });
@@ -1348,6 +1427,7 @@ print(total)</code></pre>
         terms.forEach(function (term) {
             if (term !== except) {
                 term.classList.remove('is-open');
+                term.setAttribute('aria-expanded', 'false');
             }
         });
     }
@@ -1355,15 +1435,10 @@ print(total)</code></pre>
     terms.forEach(function (term) {
         term.addEventListener('click', function (event) {
             event.stopPropagation();
-            var wasOpen = term.classList.contains('is-open');
+            var nextOpen = !term.classList.contains('is-open');
             closeTerms(term);
-            term.classList.toggle('is-open', !wasOpen);
-        });
-        term.addEventListener('keydown', function (event) {
-            if (event.key === 'Enter' || event.key === ' ') {
-                event.preventDefault();
-                term.click();
-            }
+            term.classList.toggle('is-open', nextOpen);
+            term.setAttribute('aria-expanded', nextOpen ? 'true' : 'false');
         });
     });
 
