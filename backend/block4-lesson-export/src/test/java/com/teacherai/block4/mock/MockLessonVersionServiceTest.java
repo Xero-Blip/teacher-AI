@@ -263,6 +263,28 @@ class MockLessonVersionServiceTest {
     }
 
     @Test
+    void aiPatchOnCodeBlockWithNullMarkdownDoesNotPrependNull() {
+        LessonBlockDTO codeBase = TestLessons.codeBlock();
+        LessonBlockDTO nullMdCode = new LessonBlockDTO(
+                codeBase.blockId(), codeBase.blockType(), codeBase.title(), null,
+                codeBase.codePayload(), codeBase.citedChunkIds(), codeBase.sectionLabel(),
+                codeBase.calloutType(), codeBase.exercisePayload(), codeBase.terms());
+        LessonCandidateDTO candidate = TestLessons.candidateWithBlocks(
+                TestLessons.replaceBlock(TestLessons.validBlocks(), 2, nullMdCode));
+        VersionCommitResultDTO v2 = service.commitAndRenderHtml("proj-ai-null-md", candidate, "v2");
+
+        VersionCommitResultDTO v3 = service.applyPatch(v2.versionId(), new LessonPatchRequest(
+                v2.versionId(), codeBase.blockId(), PatchMode.AI_PATCH, "补充循环不变式说明"));
+
+        LessonBlockDTO patched = service.getVersion(v3.versionId()).blocks().stream()
+                .filter(block -> block.blockId().equals(codeBase.blockId())).findFirst().orElseThrow();
+        assertEquals("> [AI 局部补丁优化] 补充循环不变式说明", patched.markdownContent());
+        String html = service.renderPreviewHtml(v3.versionId());
+        assertFalse(html.contains("<p>null</p>"));
+        assertTrue(html.contains("<p>[AI 局部补丁优化] 补充循环不变式说明</p>"));
+    }
+
+    @Test
     void failedOrUnknownBlockPatchNeverCreatesAVersion() {
         VersionCommitResultDTO v2 = service.commitAndRenderHtml(
                 "proj-badpatch", TestLessons.validCandidate(), "v2");

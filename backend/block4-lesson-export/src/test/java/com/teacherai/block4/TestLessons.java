@@ -139,11 +139,11 @@ public final class TestLessons {
         ExercisePayloadDTO exercise = new ExercisePayloadDTO(
                 "循环结束后 total 的值是多少？",
                 List.of(
-                        new ExerciseOptionDTO("A", "60"),
-                        new ExerciseOptionDTO("B", "30"),
+                        new ExerciseOptionDTO("A", "30"),
+                        new ExerciseOptionDTO("B", "60"),
                         new ExerciseOptionDTO("C", "10")),
                 "B",
-                "循环会把 10、20、30 依次累加，因此 total 等于 30，答案是 B。",
+                "循环会把 10、20、30 依次累加，因此 total 等于 60，答案是 B。",
                 "先预测再点击选项");
         return new LessonBlockDTO(
                 "blk_quiz_01", BlockType.EXERCISE, "四、预测自测",

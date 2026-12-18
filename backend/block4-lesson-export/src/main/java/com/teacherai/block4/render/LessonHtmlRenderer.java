@@ -68,13 +68,14 @@ public class LessonHtmlRenderer {
         StringBuilder toc = new StringBuilder(1024);
         int sectionNumber = 0;
         List<LessonBlockDTO> blocks = snapshot.blocks() == null ? List.of() : snapshot.blocks();
+        Map<String, TermGlossDTO> glossaryIndex = indexGlossary(snapshot.glossary(), blocks);
         for (int i = 0; i < blocks.size(); i++) {
             LessonBlockDTO block = blocks.get(i);
             if (block == null) {
                 continue;
             }
             sectionNumber++;
-            sections.append(renderSection(block, sectionNumber));
+            sections.append(renderSection(block, sectionNumber, glossaryIndex));
             toc.append(renderTocItem("sec-" + sectionNumber, sectionNumber, displayTitle(block)));
         }
 
@@ -104,7 +105,7 @@ public class LessonHtmlRenderer {
     // sections
     // ------------------------------------------------------------------
 
-    private String renderSection(LessonBlockDTO block, int number) {
+    private String renderSection(LessonBlockDTO block, int number, Map<String, TermGlossDTO> glossaryIndex) {
         String anchor = "sec-" + number;
         String type = block.blockType() == null ? "KNOWLEDGE" : block.blockType().name();
         String typeLabel = typeLabel(block.blockType());
@@ -121,7 +122,7 @@ public class LessonHtmlRenderer {
                 .append("<h2>").append(HtmlEscaper.escape(displayTitle(block))).append("</h2>\n");
 
         String body = renderBlockBody(block);
-        body = termHighlighter.highlight(body, block.terms());
+        body = termHighlighter.highlight(body, resolveBlockTerms(block.terms(), glossaryIndex));
         String callout = normalizeCallout(block.calloutType());
         if (callout != null) {
             body = "<div class=\"callout callout--" + callout + "\">\n" + body + "</div>\n";
@@ -130,6 +131,64 @@ public class LessonHtmlRenderer {
         out.append(renderCitations(block.citedChunkIds()));
         out.append("</section>\n");
         return out.toString();
+    }
+
+    /**
+     * Builds a normalized lookup table of glossary definitions from the
+     * snapshot-level glossary and all blocks so that block-local terms with
+     * omitted definitions inherit the merged formal/plain explanations.
+     */
+    private static Map<String, TermGlossDTO> indexGlossary(List<TermGlossDTO> glossary,
+                                                           List<LessonBlockDTO> blocks) {
+        Map<String, TermGlossDTO> index = new LinkedHashMap<>();
+        mergeTermsInto(index, glossary);
+        if (blocks != null) {
+            for (LessonBlockDTO block : blocks) {
+                if (block != null) {
+                    mergeTermsInto(index, block.terms());
+                }
+            }
+        }
+        return index;
+    }
+
+    private static void mergeTermsInto(Map<String, TermGlossDTO> index, List<TermGlossDTO> terms) {
+        if (terms == null || terms.isEmpty()) {
+            return;
+        }
+        for (TermGlossDTO term : terms) {
+            if (term == null || isBlank(term.term())) {
+                continue;
+            }
+            String key = term.term().trim();
+            TermGlossDTO existing = index.get(key);
+            if (existing == null) {
+                index.put(key, new TermGlossDTO(key, term.formalDef(), term.plainAnalogy()));
+            } else {
+                String formal = isBlank(existing.formalDef()) ? term.formalDef() : existing.formalDef();
+                String plain = isBlank(existing.plainAnalogy()) ? term.plainAnalogy() : existing.plainAnalogy();
+                index.put(key, new TermGlossDTO(key, formal, plain));
+            }
+        }
+    }
+
+    private static List<TermGlossDTO> resolveBlockTerms(List<TermGlossDTO> blockTerms,
+                                                        Map<String, TermGlossDTO> glossaryIndex) {
+        if (blockTerms == null || blockTerms.isEmpty()) {
+            return List.of();
+        }
+        List<TermGlossDTO> resolved = new ArrayList<>(blockTerms.size());
+        for (TermGlossDTO term : blockTerms) {
+            if (term == null || isBlank(term.term())) {
+                continue;
+            }
+            String key = term.term().trim();
+            TermGlossDTO merged = glossaryIndex.get(key);
+            String formal = isBlank(term.formalDef()) && merged != null ? merged.formalDef() : term.formalDef();
+            String plain = isBlank(term.plainAnalogy()) && merged != null ? merged.plainAnalogy() : term.plainAnalogy();
+            resolved.add(new TermGlossDTO(key, formal, plain));
+        }
+        return resolved;
     }
 
     /**

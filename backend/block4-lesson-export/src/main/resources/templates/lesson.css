@@ -685,12 +685,23 @@ h1, h2, h3, h4, h5, h6 {
 /* --------------------------------- terms --------------------------------- */
 .term {
     position: relative;
+    display: inline;
+    margin: 0;
+    padding: 0;
+    border: 0;
+    background: transparent;
+    color: inherit;
+    font: inherit;
+    line-height: inherit;
+    letter-spacing: inherit;
+    text-align: inherit;
+    vertical-align: baseline;
     text-decoration: underline dotted;
     text-decoration-color: var(--forest);
     text-underline-offset: 3px;
     cursor: help;
-    font-style: inherit;
-    font-weight: inherit;
+    -webkit-appearance: none;
+    appearance: none;
 }
 
 .term:focus {

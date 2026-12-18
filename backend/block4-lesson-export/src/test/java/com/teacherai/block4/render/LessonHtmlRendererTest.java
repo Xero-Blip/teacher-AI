@@ -144,11 +144,11 @@ class LessonHtmlRendererTest {
         assertEquals(1, count(html, "class=\"quiz-option is-answer\""));
         assertEquals(1, count(html, "data-key=\"B\""));
         assertTrue(html.contains("<span class=\"quiz-option__key\">B</span>"));
-        assertTrue(html.contains("<span class=\"quiz-option__text\">30</span>"));
+        assertTrue(html.contains("<span class=\"quiz-option__text\">60</span>"));
         assertTrue(html.contains("<p class=\"quiz__feedback\" aria-live=\"polite\"></p>"));
         assertTrue(html.contains("<div class=\"quiz__explanation\" hidden>"));
         assertTrue(html.contains("<p><strong>正确答案：B</strong></p>"));
-        assertTrue(html.contains("依次累加，因此 total 等于 30，答案是 B。"));
+        assertTrue(html.contains("依次累加，因此 total 等于 60，答案是 B。"));
         assertTrue(html.contains("is-correct"));
         assertTrue(html.contains("is-wrong"));
         assertTrue(html.contains("quiz__explanation"));
@@ -170,11 +170,13 @@ class LessonHtmlRendererTest {
         assertTrue(html.contains("大白话</span>像数包裹，包裹越多越慢</p>"));
         assertFalse(html.contains("专业定义</span>—</p>"));
 
-        String termSpan = "<span class=\"term\" tabindex=\"0\" role=\"note\" "
+        String termButton = "<button type=\"button\" class=\"term\" aria-expanded=\"false\" "
                 + "data-definition=\"算法运行时间随输入规模增长的趋势\" "
-                + "data-plain=\"像数包裹，包裹越多越慢\">时间复杂度</span>";
+                + "data-plain=\"像数包裹，包裹越多越慢\">时间复杂度</button>";
         assertEquals(3, count(html, "class=\"term\""));
-        assertTrue(html.contains(termSpan));
+        assertTrue(html.contains(termButton));
+        assertFalse(html.contains("tabindex=\"0\""));
+        assertFalse(html.contains("role=\"note\""));
         assertTrue(html.contains("data-definition=\"算法运行时间随输入规模增长的趋势\""));
 
         assertEquals(5, count(html, "<li><a href=\"#sec-"));
@@ -319,6 +321,25 @@ class LessonHtmlRendererTest {
         assertEquals(1, count(lower, "<script"));
         assertTrue(html.indexOf("id=\"sec-2\"") < html.indexOf("chunk-probe-428"));
         assertTrue(html.indexOf("chunk-probe-428") < html.indexOf("id=\"sec-3\""));
+    }
+
+    @Test
+    void blockTermWithBlankDefinitionInheritsMergedGlossaryDefinition() {
+        LessonBlockDTO summaryBase = TestLessons.summaryBlock();
+        LessonBlockDTO summaryWithPartialTerm = new LessonBlockDTO(
+                summaryBase.blockId(), summaryBase.blockType(), summaryBase.title(),
+                "回顾一下时间复杂度与指针推进顺序。",
+                summaryBase.codePayload(), summaryBase.citedChunkIds(),
+                summaryBase.sectionLabel(), summaryBase.calloutType(), summaryBase.exercisePayload(),
+                List.of(new TermGlossDTO(" 时间复杂度 ", "", "就像数包裹")));
+        LessonCandidateDTO candidate = TestLessons.candidateWithBlocks(
+                TestLessons.replaceBlock(TestLessons.validBlocks(), 4, summaryWithPartialTerm));
+
+        String html = renderer.render(TestLessons.snapshotFor(candidate));
+
+        assertFalse(html.contains("data-definition=\"—\""));
+        assertTrue(html.contains("<button type=\"button\" class=\"term\" aria-expanded=\"false\" "
+                + "data-definition=\"算法运行时间随输入规模增长的趋势\" data-plain=\"就像数包裹\">时间复杂度</button>"));
     }
 
     @Test
