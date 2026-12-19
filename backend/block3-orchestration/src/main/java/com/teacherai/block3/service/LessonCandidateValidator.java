@@ -1,6 +1,7 @@
 package com.teacherai.block3.service;
 
 import com.teacherai.contract.knowledge.EvidenceChunkDTO;
+import com.teacherai.contract.chat.IntentSnapshotDTO;
 import com.teacherai.contract.lesson.BlockType;
 import com.teacherai.contract.lesson.LessonBlockDTO;
 import com.teacherai.contract.lesson.LessonCandidateDTO;
@@ -12,6 +13,7 @@ import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 
 /**
@@ -22,6 +24,85 @@ import java.util.Set;
 @Component
 @ConditionalOnProperty(name = "teacherai.mock.block3-chat", havingValue = "false", matchIfMissing = false)
 public class LessonCandidateValidator {
+
+    /**
+     * 清洗模型给的 chunkId 首尾空白并去重，让后续校验、修复 Prompt 与区块 4 落库使用同一份标识。
+     */
+    public LessonCandidateDTO normalizeCitations(LessonCandidateDTO candidate) {
+        if (candidate == null || candidate.blocks() == null) {
+            return candidate;
+        }
+        boolean changed = false;
+        List<LessonBlockDTO> normalized = new ArrayList<>(candidate.blocks().size());
+        for (LessonBlockDTO block : candidate.blocks()) {
+            if (block == null || block.citedChunkIds() == null) {
+                normalized.add(block);
+                continue;
+            }
+            List<String> cleaned = block.citedChunkIds().stream()
+                    .filter(Objects::nonNull)
+                    .map(String::trim)
+                    .filter(id -> !id.isEmpty())
+                    .distinct()
+                    .toList();
+            if (cleaned.equals(block.citedChunkIds())) {
+                normalized.add(block);
+                continue;
+            }
+            changed = true;
+            normalized.add(new LessonBlockDTO(
+                    block.blockId(), block.blockType(), block.title(), block.markdownContent(),
+                    block.codePayload(), cleaned, block.sectionLabel(), block.calloutType(),
+                    block.exercisePayload(), block.terms()
+            ));
+        }
+        return changed ? new LessonCandidateDTO(
+                candidate.title(), candidate.learningObjectives(), candidate.targetAudience(),
+                candidate.durationMinutes(), List.copyOf(normalized)
+        ) : candidate;
+    }
+
+    /**
+     * 区块 3 的完整硬校验：引用白名单 + blockType 非空 + needCodeDemo 结构要求。
+     */
+    public List<String> policyErrors(LessonCandidateDTO candidate,
+                                     List<EvidenceChunkDTO> evidence,
+                                     IntentSnapshotDTO intent) {
+        Set<String> errors = new LinkedHashSet<>(citationErrors(candidate, evidence));
+        if (candidate == null) {
+            return List.copyOf(errors);
+        }
+        List<LessonBlockDTO> blocks = candidate.blocks() == null ? List.of() : candidate.blocks();
+        boolean hasCode = false;
+        boolean hasExercise = false;
+        for (int i = 0; i < blocks.size(); i++) {
+            LessonBlockDTO block = blocks.get(i);
+            if (block == null) {
+                errors.add("第 " + (i + 1) + " 个块为空");
+                continue;
+            }
+            if (block.blockType() == null) {
+                errors.add("块 " + blockLabel(block, i) + " 的 blockType 为空");
+                continue;
+            }
+            hasCode |= block.blockType() == BlockType.CODE;
+            hasExercise |= block.blockType() == BlockType.EXERCISE;
+        }
+
+        if (intent != null) {
+            if (intent.needCodeDemo()) {
+                if (!hasCode) {
+                    errors.add("needCodeDemo=true 时至少需要包含一个 CODE 互动代码块");
+                }
+                if (!hasExercise) {
+                    errors.add("needCodeDemo=true 时至少需要包含一个 EXERCISE 练习块");
+                }
+            } else if (hasCode) {
+                errors.add("needCodeDemo=false 时不得包含 CODE 块");
+            }
+        }
+        return List.copyOf(errors);
+    }
 
     public List<String> citationErrors(LessonCandidateDTO candidate, List<EvidenceChunkDTO> evidence) {
         if (candidate == null) {
@@ -38,7 +119,7 @@ public class LessonCandidateValidator {
         if (evidence != null) {
             for (EvidenceChunkDTO chunk : evidence) {
                 if (chunk != null && chunk.chunkId() != null && !chunk.chunkId().isBlank()) {
-                    whitelist.putIfAbsent(chunk.chunkId(), chunk);
+                    whitelist.putIfAbsent(chunk.chunkId().trim(), chunk);
                 }
             }
         }

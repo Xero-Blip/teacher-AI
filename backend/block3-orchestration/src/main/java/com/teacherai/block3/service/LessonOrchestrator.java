@@ -37,7 +37,6 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
-import java.util.concurrent.locks.ReentrantLock;
 
 /**
  * 区块 3 真实四阶段异步教学编排引擎。
@@ -64,7 +63,6 @@ public class LessonOrchestrator {
     private final Block3Properties properties;
     private final ChatSessionRepository sessionRepository;
     private final ChatIntentSnapshotRepository snapshotRepository;
-    private final SessionLockRegistry lockRegistry;
     private final ObjectMapper objectMapper;
     private final TransactionTemplate transactionTemplate;
     private final ThreadPoolTaskExecutor executor;
@@ -78,7 +76,6 @@ public class LessonOrchestrator {
                               Block3Properties properties,
                               ChatSessionRepository sessionRepository,
                               ChatIntentSnapshotRepository snapshotRepository,
-                              SessionLockRegistry lockRegistry,
                               ObjectMapper objectMapper,
                               PlatformTransactionManager transactionManager,
                               @Qualifier(Block3Configuration.ORCHESTRATION_EXECUTOR_BEAN)
@@ -92,7 +89,6 @@ public class LessonOrchestrator {
         this.properties = properties;
         this.sessionRepository = sessionRepository;
         this.snapshotRepository = snapshotRepository;
-        this.lockRegistry = lockRegistry;
         this.objectMapper = objectMapper;
         this.transactionTemplate = new TransactionTemplate(transactionManager);
         this.executor = executor;
@@ -163,8 +159,7 @@ public class LessonOrchestrator {
                     completeSession(job, commit.versionId());
                     sessionCompleted = true;
                 } catch (RuntimeException retryFailure) {
-                    log.error("Block3 任务 {} 会话收尾重试仍失败，将按版本已生成上报成功",
-                            job.taskId(), retryFailure);
+                    log.error("Block3 任务 {} 会话收尾重试仍失败", job.taskId(), retryFailure);
                 }
             }
 
@@ -175,6 +170,14 @@ public class LessonOrchestrator {
             successPayload.put("sessionFinalized", sessionCompleted);
             if (!state.warnings.isEmpty()) {
                 successPayload.put("warnings", List.copyOf(state.warnings));
+            }
+            state.progress = 100;
+            if (!sessionCompleted) {
+                // 不能对外上报 SUCCEEDED 却把 DB 留在 GENERATING；保留已提交版本信息，
+                // 以 FAILED 终态明确告知收尾失败。下次 startGeneration 会先按快照 resultVersionId 对账。
+                failTaskQuietly(job.taskId(), state, evidence.size(), successPayload,
+                        "课时版本 " + commit.versionId() + " 已提交，但会话状态收尾失败，请刷新会话后重试");
+                return;
             }
             String successMessage = "课时 v" + commit.versionNo() + " 已生成完毕，可前往预览区查看";
             try {
@@ -253,12 +256,14 @@ public class LessonOrchestrator {
     private LessonCandidateDTO validateAndRepair(GenerationJob job,
                                                   LessonCandidateDTO candidate,
                                                   List<EvidenceChunkDTO> evidence,
-                                                  RunState state) {
-        List<String> errors = collectValidationErrors(candidate, evidence);
+                                                  RunState state) throws InterruptedException {
+        candidate = candidateValidator.normalizeCitations(candidate);
+        List<String> errors = collectValidationErrors(candidate, evidence, job.snapshot());
         state.validationAttempts = 1;
         int maxRepairs = Math.max(0, properties.getMaxRepairAttempts());
 
         while (!errors.isEmpty() && state.repairs < maxRepairs) {
+            ensureNotInterrupted();
             state.repairs++;
             int repairAttempt = state.repairs;
             Map<String, Object> repairPayload = new LinkedHashMap<>();
@@ -275,12 +280,17 @@ public class LessonOrchestrator {
             try {
                 repaired = repairCandidate(job, candidate, evidence, errors, repairAttempt, maxRepairs);
             } catch (RuntimeException repairFailure) {
-                errors = List.of("定向修复生成调用失败: " + readableMessage(repairFailure));
+                // 保留原始校验错误，再追加本次修复调用异常；下一轮修复 Prompt 仍能看到真正的
+                // 结构/引用错误，最终失败信息也不会丢失原始原因。
+                List<String> combinedErrors = new ArrayList<>(errors);
+                combinedErrors.add("定向修复生成调用失败（第 " + repairAttempt + " 次）: "
+                        + readableMessage(repairFailure));
+                errors = List.copyOf(combinedErrors);
                 continue;
             }
-            candidate = repaired;
+            candidate = candidateValidator.normalizeCitations(repaired);
             state.validationAttempts++;
-            errors = collectValidationErrors(candidate, evidence);
+            errors = collectValidationErrors(candidate, evidence, job.snapshot());
         }
 
         if (!errors.isEmpty()) {
@@ -295,7 +305,8 @@ public class LessonOrchestrator {
     }
 
     private List<String> collectValidationErrors(LessonCandidateDTO candidate,
-                                                  List<EvidenceChunkDTO> evidence) {
+                                                  List<EvidenceChunkDTO> evidence,
+                                                  IntentSnapshotDTO intent) {
         Set<String> errors = new LinkedHashSet<>();
         if (candidate == null) {
             errors.add("候选课时为空");
@@ -318,7 +329,7 @@ public class LessonOrchestrator {
         } catch (RuntimeException validationFailure) {
             errors.add("课时校验调用异常: " + readableMessage(validationFailure));
         }
-        errors.addAll(candidateValidator.citationErrors(candidate, evidence));
+        errors.addAll(candidateValidator.policyErrors(candidate, evidence, intent));
         return List.copyOf(errors);
     }
 
@@ -350,45 +361,39 @@ public class LessonOrchestrator {
     }
 
     private void completeSession(GenerationJob job, String versionId) {
-        ReentrantLock lock = lockRegistry.forSession(job.sessionId());
-        lock.lock();
-        try {
-            // 先在独立事务中回填快照结果版本，再单独推进会话到 COMPLETED。
-            // 这样即使第二步短暂失败，重启恢复也能凭已回填的 resultVersionId 收敛到 COMPLETED，
-            // 不会把已生成的版本当作“未生成”重新提交。
-            Boolean attached = transactionTemplate.execute(status -> {
-                int changed = snapshotRepository.attachResultVersion(job.snapshotId(), versionId);
-                if (changed == 1) {
-                    return true;
-                }
-                var existing = snapshotRepository.findById(job.snapshotId()).orElse(null);
-                return existing != null && versionId.equals(existing.getResultVersionId());
-            });
-            if (!Boolean.TRUE.equals(attached)) {
-                throw new IllegalStateException("意图快照不存在或已回填其他版本: " + job.snapshotId());
+        // 先回填快照结果，再在另一个事务中对会话行加锁并推进状态。异步收尾不参与 JVM 会话锁，
+        // 避免被同会话正在进行的慢 LLM 发言阻塞；行锁保证不乱序覆盖教师发言事务写入的状态。
+        Boolean attached = transactionTemplate.execute(status -> {
+            int changed = snapshotRepository.attachResultVersion(job.snapshotId(), versionId);
+            if (changed == 1) {
+                return true;
             }
-
-            transactionTemplate.executeWithoutResult(status -> {
-                ChatSessionEntity session = sessionRepository.findById(job.sessionId())
-                        .orElseThrow(() -> new BusinessException(
-                                ErrorCode.SESSION_NOT_FOUND, "备课会话不存在: " + job.sessionId()
-                        ));
-                SessionStatus next = SessionStateMachine.afterGenerationSucceeded(session.getStatus());
-                session.setStatus(next);
-                session.setUpdatedAt(Instant.now());
-                sessionRepository.save(session);
-            });
-        } finally {
-            lock.unlock();
+            var existing = snapshotRepository.findById(job.snapshotId()).orElse(null);
+            return existing != null && versionId.equals(existing.getResultVersionId());
+        });
+        if (!Boolean.TRUE.equals(attached)) {
+            throw new IllegalStateException("意图快照不存在或已回填其他版本: " + job.snapshotId());
         }
+
+        transactionTemplate.executeWithoutResult(status -> {
+            ChatSessionEntity session = sessionRepository.findByIdForUpdate(job.sessionId())
+                    .orElseThrow(() -> new BusinessException(
+                            ErrorCode.SESSION_NOT_FOUND, "备课会话不存在: " + job.sessionId()
+                    ));
+            if (session.getStatus() == SessionStatus.COMPLETED) {
+                return;
+            }
+            SessionStatus next = SessionStateMachine.afterGenerationSucceeded(session.getStatus());
+            session.setStatus(next);
+            session.setUpdatedAt(Instant.now());
+            sessionRepository.save(session);
+        });
     }
 
     private void rollbackSessionQuietly(GenerationJob job) {
-        ReentrantLock lock = lockRegistry.forSession(job.sessionId());
-        lock.lock();
         try {
             transactionTemplate.executeWithoutResult(status -> {
-                ChatSessionEntity session = sessionRepository.findById(job.sessionId()).orElse(null);
+                ChatSessionEntity session = sessionRepository.findByIdForUpdate(job.sessionId()).orElse(null);
                 if (session != null && session.getStatus() == SessionStatus.GENERATING) {
                     boolean intentComplete;
                     try {
@@ -407,8 +412,6 @@ public class LessonOrchestrator {
             });
         } catch (RuntimeException rollbackFailure) {
             log.error("Block3 任务 {} 回滚会话 {} 失败", job.taskId(), job.sessionId(), rollbackFailure);
-        } finally {
-            lock.unlock();
         }
     }
 
@@ -457,15 +460,11 @@ public class LessonOrchestrator {
     private String buildQuery(IntentSnapshotDTO intent) {
         List<String> parts = new ArrayList<>();
         addIfPresent(parts, intent.topic());
-        addIfPresent(parts, intent.targetAudience());
         if (intent.keyPoints() != null) {
             for (String keyPoint : intent.keyPoints()) {
                 addIfPresent(parts, keyPoint);
             }
         }
-        addIfPresent(parts, intent.priorKnowledge());
-        addIfPresent(parts, intent.painPoint());
-        addIfPresent(parts, intent.expectedOutcome());
         return String.join(" ", parts);
     }
 

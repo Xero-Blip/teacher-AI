@@ -22,5 +22,8 @@ class PromptTemplateLoaderTest {
         assertThat(loader.load(PromptTemplateLoader.LESSON_GENERATE)).doesNotContain("frozenIntent");
         assertThat(loader.load(PromptTemplateLoader.LESSON_REPAIR)).doesNotContain("frozenIntent");
         assertThat(loader.load(PromptTemplateLoader.LESSON_SCHEMA)).doesNotContain("frozenIntent");
+        assertThat(loader.load(PromptTemplateLoader.INTENT_EXTRACT)).doesNotContain("intent_schema.txt");
+        assertThat(loader.load(PromptTemplateLoader.LESSON_GENERATE)).doesNotContain("lesson_schema.txt");
+        assertThat(loader.load(PromptTemplateLoader.LESSON_REPAIR)).doesNotContain("lesson_schema.txt");
     }
 }

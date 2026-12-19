@@ -1,12 +1,15 @@
 package com.teacherai.block3.service;
 
 import com.teacherai.contract.chat.IntentSnapshotDTO;
+import com.teacherai.contract.common.BusinessException;
+import com.teacherai.contract.common.ErrorCode;
 import org.junit.jupiter.api.Test;
 
 import java.util.Arrays;
 import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class IntentRulesTest {
 
@@ -120,5 +123,43 @@ class IntentRulesTest {
         assertThat(preserved.boundMaterialIds()).containsExactly("mat-1");
         assertThat(preserved.needCodeDemo()).isTrue();
         assertThat(explicitlyDisabled.needCodeDemo()).isFalse();
+    }
+
+    @Test
+    void explicitBlankAndEmptyOverrideFieldsAreNotSilentlyIgnored() {
+        IntentSnapshotDTO draft = new IntentSnapshotDTO(
+                "二叉树", "大二计算机专业", 45, List.of("先序遍历"), List.of("mat-1"), false, List.of(),
+                null, null, null
+        );
+        IntentSnapshotDTO blankTopic = new IntentSnapshotDTO(
+                "   ", null, null, null, null, false, null, null, null, null
+        );
+        IntentSnapshotDTO emptyKeyPoints = new IntentSnapshotDTO(
+                null, null, null, List.of(), null, false, null, null, null, null
+        );
+
+        IntentSnapshotDTO afterBlankTopic = IntentRules.applyOverride(draft, blankTopic, false);
+        IntentSnapshotDTO afterEmptyKeyPoints = IntentRules.applyOverride(draft, emptyKeyPoints, false);
+
+        assertThat(afterBlankTopic.topic()).isNull();
+        assertThat(afterBlankTopic.missingFields()).containsExactly("topic");
+        assertThat(afterEmptyKeyPoints.keyPoints()).isEmpty();
+        assertThat(afterEmptyKeyPoints.missingFields()).containsExactly("keyPoints");
+    }
+
+    @Test
+    void nonPositiveDurationInOverrideIsRejected() {
+        IntentSnapshotDTO draft = new IntentSnapshotDTO(
+                "二叉树", "大二计算机专业", 45, List.of("先序遍历"), List.of(), false, List.of(),
+                null, null, null
+        );
+        IntentSnapshotDTO invalidDuration = new IntentSnapshotDTO(
+                null, null, 0, null, null, false, null, null, null, null
+        );
+
+        assertThatThrownBy(() -> IntentRules.applyOverride(draft, invalidDuration, false))
+                .isInstanceOf(BusinessException.class)
+                .satisfies(error -> assertThat(((BusinessException) error).getErrorCode())
+                        .isEqualTo(ErrorCode.BAD_REQUEST));
     }
 }

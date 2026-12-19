@@ -17,4 +17,4 @@
 5. needCodeDemo 表示是否需要可调试的互动代码示例。除非教师本轮明确要求增加或取消代码互动，否则沿用 currentIntent.needCodeDemo。
 6. 可选的 priorKnowledge、painPoint、expectedOutcome 在教师提到时更新；未提到时保留原值；仍未知则为 null。
 7. missingFields 由后端强制计算，你仍可返回当前判断，但不要为了“看起来完整”而虚构字段。
-8. 只返回一个符合 intent_schema.txt 的 JSON 对象，不要输出 Markdown、解释文字或额外字段。
+8. 只返回一个符合目标 JSON Schema 的 JSON 对象，不要输出 Markdown、解释文字或额外字段。

@@ -35,7 +35,7 @@ public class ChatMessageEntity {
     private String content;
 
     @Enumerated(EnumType.STRING)
-    @Column(name = "input_type", length = 16, nullable = false)
+    @Column(name = "input_type", length = 32, nullable = false)
     private InputType inputType;
 
     @Column(name = "created_at", nullable = false)

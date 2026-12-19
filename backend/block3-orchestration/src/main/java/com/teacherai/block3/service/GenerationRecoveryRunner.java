@@ -23,7 +23,6 @@ import java.time.Instant;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.concurrent.locks.ReentrantLock;
 
 /**
  * 启动时修复上次进程异常退出遗留的 GENERATING 会话。
@@ -32,6 +31,10 @@ import java.util.concurrent.locks.ReentrantLock;
  * GENERATING 会话都已失去执行线程：若最近一次冻结快照已有 resultVersionId，则说明版本
  * 已提交、直接收敛为 COMPLETED；否则按当前意图草稿是否完整恢复为 READY_TO_GENERATE 或
  * COLLECTING，并尽力把遗留异步任务标记为 FAILED，绝不让会话永久卡在 GENERATING。</p>
+ *
+ * <p><strong>部署约束：</strong>启动恢复假定同一时刻只有一个应用实例在运行（开发/演示默认
+ * 单实例）；多实例部署需要引入任务租约/心跳后再启用该扫描，否则实例 B 重启可能误回滚
+ * 实例 A 正在执行的任务。</p>
  */
 @Component
 @ConditionalOnProperty(name = "teacherai.mock.block3-chat", havingValue = "false", matchIfMissing = false)
@@ -42,20 +45,17 @@ public class GenerationRecoveryRunner implements ApplicationRunner {
     private final ChatSessionRepository sessionRepository;
     private final ChatIntentSnapshotRepository snapshotRepository;
     private final TaskEventPublisher taskEventPublisher;
-    private final SessionLockRegistry lockRegistry;
     private final ObjectMapper objectMapper;
     private final TransactionTemplate transactionTemplate;
 
     public GenerationRecoveryRunner(ChatSessionRepository sessionRepository,
                                     ChatIntentSnapshotRepository snapshotRepository,
                                     TaskEventPublisher taskEventPublisher,
-                                    SessionLockRegistry lockRegistry,
                                     ObjectMapper objectMapper,
                                     PlatformTransactionManager transactionManager) {
         this.sessionRepository = sessionRepository;
         this.snapshotRepository = snapshotRepository;
         this.taskEventPublisher = taskEventPublisher;
-        this.lockRegistry = lockRegistry;
         this.objectMapper = objectMapper;
         this.transactionTemplate = new TransactionTemplate(transactionManager);
     }
@@ -93,18 +93,14 @@ public class GenerationRecoveryRunner implements ApplicationRunner {
     }
 
     private boolean recoverOne(String sessionId) {
-        ReentrantLock lock = lockRegistry.forSession(sessionId);
-        lock.lock();
         try {
             RecoveryPlan plan = transactionTemplate.execute(status -> {
-                ChatSessionEntity session = sessionRepository.findById(sessionId).orElse(null);
+                ChatSessionEntity session = sessionRepository.findByIdForUpdate(sessionId).orElse(null);
                 if (session == null || session.getStatus() != SessionStatus.GENERATING) {
                     return null;
                 }
                 ChatIntentSnapshotEntity latest = snapshotRepository
-                        .findBySessionIdOrderByCreatedAtDesc(sessionId)
-                        .stream()
-                        .findFirst()
+                        .findFirstBySessionIdOrderByCreatedAtDescSnapshotIdDesc(sessionId)
                         .orElse(null);
                 boolean hasResult = latest != null
                         && latest.getResultVersionId() != null
@@ -152,8 +148,6 @@ public class GenerationRecoveryRunner implements ApplicationRunner {
         } catch (RuntimeException recoveryFailure) {
             log.error("Block3 启动恢复会话 {} 失败", sessionId, recoveryFailure);
             return false;
-        } finally {
-            lock.unlock();
         }
     }
 

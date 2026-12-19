@@ -98,28 +98,31 @@ public class ChatSessionService {
     }
 
     public SessionMessagesResponse getMessages(String sessionId) {
+        reconcileBeforeRead(sessionId);
         SessionBundle bundle = loadBundle(sessionId);
         return new SessionMessagesResponse(sessionId, bundle.status(), bundle.intent(), bundle.messages());
     }
 
     public ChatReplyDTO sendMessage(String sessionId, SendMessageRequest request) {
+        // 先验证会话存在与项目归属，避免任意随机 sessionId 参与加锁/哈希分片。
+        loadBundle(sessionId);
+        if (request == null || request.content() == null || request.content().isBlank()) {
+            throw new BusinessException(ErrorCode.EMPTY_MESSAGE);
+        }
+
+        String content = request.content().trim();
+        InputType inputType = request.inputType() == null ? InputType.TEXT : request.inputType();
         ReentrantLock lock = lockRegistry.forSession(sessionId);
         lock.lock();
         try {
             SessionBundle bundle = loadBundle(sessionId);
-            if (request == null || request.content() == null || request.content().isBlank()) {
-                throw new BusinessException(ErrorCode.EMPTY_MESSAGE);
-            }
-
-            String content = request.content().trim();
-            InputType inputType = request.inputType() == null ? InputType.TEXT : request.inputType();
             List<String> boundMaterialIds = request.boundMaterialIds() != null
                     ? IntentRules.sanitizeList(request.boundMaterialIds())
                     : bundle.intent().boundMaterialIds();
 
             // 长对话：只把“历史摘要 + 最近 4 轮原文 + 最新发言”送去提取意图，避免上下文无限增长。
             HistoryCompressionService.PreparedHistory prepared = historyCompressionService.prepare(
-                    bundle.projectId(), bundle.summaryText(), bundle.messages()
+                    bundle.projectId(), bundle.summaryText(), bundle.summarizedUntilMsgId(), bundle.messages()
             );
             IntentSnapshotDTO updated = intentExtractionService.extract(
                     bundle.projectId(), bundle.intent(), prepared.summaryText(),
@@ -127,33 +130,37 @@ public class ChatSessionService {
             );
             List<String> missing = updated.missingFields();
             boolean canGenerate = missing.isEmpty();
-            SessionStatus nextStatus = SessionStateMachine.afterIntentUpdated(bundle.status(), canGenerate);
-            String replyText = ClarificationPolicy.buildReply(updated, missing, nextStatus);
-            Instant now = Instant.now();
-
-            ChatMessageEntity userMessage = new ChatMessageEntity(sessionId, "USER", content, inputType, now);
-            ChatMessageEntity assistantMessage = new ChatMessageEntity(
-                    sessionId, "ASSISTANT", replyText, InputType.TEXT, Instant.now()
-            );
             String intentJson = writeIntent(updated);
-            transactionTemplate.executeWithoutResult(status -> {
-                ChatSessionEntity session = requireSession(sessionId);
+
+            // 慢 LLM 调用结束后，用行锁读取最新会话状态再落库：异步编排可能已在这期间 COMPLETED，
+            // 不能把先前读到的 GENERATING 旧状态覆盖回去。
+            ChatReplyDTO reply = transactionTemplate.execute(status -> {
+                ChatSessionEntity session = requireOwnedSessionForUpdate(sessionId);
+                SessionStatus nextStatus = SessionStateMachine.afterIntentUpdated(
+                        session.getStatus(), canGenerate
+                );
+                String replyText = ClarificationPolicy.buildReply(updated, missing, nextStatus);
+                Instant now = Instant.now();
                 session.setActiveIntentJson(intentJson);
                 session.setSummaryText(prepared.summaryText());
+                session.setSummarizedUntilMsgId(prepared.summarizedUntilMsgId());
                 session.setStatus(nextStatus);
                 session.setUpdatedAt(now);
                 sessionRepository.save(session);
-                messageRepository.save(userMessage);
-                messageRepository.save(assistantMessage);
+                messageRepository.save(new ChatMessageEntity(sessionId, "USER", content, inputType, now));
+                messageRepository.save(new ChatMessageEntity(
+                        sessionId, "ASSISTANT", replyText, InputType.TEXT, now
+                ));
+                return new ChatReplyDTO(replyText, updated, missing, canGenerate, nextStatus);
             });
-
-            return new ChatReplyDTO(replyText, updated, missing, canGenerate, nextStatus);
+            return Objects.requireNonNull(reply, "发言落库事务不应返回空回复");
         } finally {
             lock.unlock();
         }
     }
 
     public IntentSnapshotDTO getIntent(String sessionId) {
+        reconcileBeforeRead(sessionId);
         return loadBundle(sessionId).intent();
     }
 
@@ -163,15 +170,20 @@ public class ChatSessionService {
      */
     public GenerateLessonResponse startGeneration(String sessionId, GenerateLessonRequest request) {
         IntentSnapshotDTO override = request == null ? null : request.snapshotOverride();
-        return startGeneration(sessionId, override, override != null && override.needCodeDemo());
+        // Java 调用方给出的 DTO 中 boolean 字段即其明确的最终值（false 也是显式关闭）。
+        return startGeneration(sessionId, override, override != null);
     }
 
     public GenerateLessonResponse startGeneration(String sessionId,
                                                   IntentSnapshotDTO snapshotOverride,
                                                   boolean needCodeDemoSpecified) {
+        verifySessionAccess(sessionId);
         ReentrantLock lock = lockRegistry.forSession(sessionId);
         lock.lock();
         try {
+            // 独立事务先提交对账结果：即使本次确认随后因意图缺项失败回滚，也不会把已生成版本
+            // 留成 GENERATING。
+            reconcileBeforeRead(sessionId);
             String snapshotId = IdGenerator.prefixed("snap-", 16);
             StartPlan plan = transactionTemplate.execute(status -> {
                 // 数据库行锁是本实例锁之外的第二道幂等保护：多实例同时确认时只有一个事务能先提交。
@@ -237,10 +249,49 @@ public class ChatSessionService {
                     .toList();
             return new SessionBundle(
                     session.getProjectId(), session.getStatus(), session.getSummaryText(),
-                    readIntent(session.getActiveIntentJson()), messages
+                    session.getSummarizedUntilMsgId(), readIntent(session.getActiveIntentJson()), messages
             );
         });
         return Objects.requireNonNull(bundle, "会话读取事务不应返回空");
+    }
+
+    private void verifySessionAccess(String sessionId) {
+        transactionTemplate.executeWithoutResult(status -> requireOwnedSession(sessionId));
+    }
+
+    /**
+     * 读取会话前只对“当前为 GENERATING”的记录做轻量检查；若最近快照已回填 resultVersionId，
+     * 则先收敛为 COMPLETED，避免刷新后仍显示生成中或误返回 40903。
+     */
+    private void reconcileBeforeRead(String sessionId) {
+        Boolean generating = transactionTemplate.execute(status ->
+                requireOwnedSession(sessionId).getStatus() == SessionStatus.GENERATING
+        );
+        if (!Boolean.TRUE.equals(generating)) {
+            return;
+        }
+        transactionTemplate.executeWithoutResult(status ->
+                reconcileCompletedGeneration(requireOwnedSessionForUpdate(sessionId))
+        );
+    }
+
+    /**
+     * 对账最近一次快照：若版本已回填而会话仍停在 GENERATING（收尾事务失败后的遗留），
+     * 则将会话推进到 COMPLETED。调用方必须已持有 chat_session 行锁。
+     */
+    private void reconcileCompletedGeneration(ChatSessionEntity session) {
+        if (session.getStatus() != SessionStatus.GENERATING) {
+            return;
+        }
+        ChatIntentSnapshotEntity latest = snapshotRepository
+                .findFirstBySessionIdOrderByCreatedAtDescSnapshotIdDesc(session.getSessionId())
+                .orElse(null);
+        if (latest == null || latest.getResultVersionId() == null || latest.getResultVersionId().isBlank()) {
+            return;
+        }
+        session.setStatus(SessionStateMachine.transition(session.getStatus(), SessionStatus.COMPLETED));
+        session.setUpdatedAt(Instant.now());
+        sessionRepository.save(session);
     }
 
     private ChatSessionEntity requireOwnedSession(String sessionId) {
@@ -289,7 +340,7 @@ public class ChatSessionService {
     private void compensateSubmitFailure(String sessionId, StartPlan plan, RuntimeException cause) {
         try {
             transactionTemplate.executeWithoutResult(status -> {
-                ChatSessionEntity session = sessionRepository.findById(sessionId).orElse(null);
+                ChatSessionEntity session = sessionRepository.findByIdForUpdate(sessionId).orElse(null);
                 if (session != null && session.getStatus() == SessionStatus.GENERATING) {
                     boolean intentComplete = readIntent(session.getActiveIntentJson())
                             .missingFields().isEmpty();
@@ -328,6 +379,7 @@ public class ChatSessionService {
     private record SessionBundle(String projectId,
                                  SessionStatus status,
                                  String summaryText,
+                                 Long summarizedUntilMsgId,
                                  IntentSnapshotDTO intent,
                                  List<ChatMessageDTO> messages) {
     }

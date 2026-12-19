@@ -7,8 +7,9 @@
 CREATE TABLE IF NOT EXISTS chat_session (
     session_id         VARCHAR(36)  NOT NULL COMMENT '备课会话唯一 ID（sess-xxxxxxxxxxxx）',
     project_id         VARCHAR(36)  NOT NULL COMMENT '归属备课项目 ID',
-    status             VARCHAR(16)  NOT NULL COMMENT '会话状态机：COLLECTING/READY_TO_GENERATE/GENERATING/COMPLETED',
+    status             VARCHAR(32)  NOT NULL COMMENT '会话状态机：COLLECTING/READY_TO_GENERATE/GENERATING/COMPLETED',
     summary_text       TEXT         NULL COMMENT '超过 10 轮后，对早期对话的模型摘要（仅用于意图提取上下文）',
+    summarized_until_msg_id BIGINT  NULL COMMENT '摘要已覆盖到的最后一条 chat_message.msg_id（增量压缩游标）',
     active_intent_json LONGTEXT     NOT NULL COMMENT '当前可编辑的结构化教学意图 IntentSnapshotDTO JSON',
     created_at         DATETIME(3)  NOT NULL COMMENT '会话创建时间',
     updated_at         DATETIME(3)  NOT NULL COMMENT '状态或意图最近变更时间',
@@ -22,7 +23,7 @@ CREATE TABLE IF NOT EXISTS chat_message (
     session_id VARCHAR(36)  NOT NULL COMMENT '所属备课会话 ID',
     role       VARCHAR(16)  NOT NULL COMMENT '消息角色：USER/ASSISTANT',
     content    TEXT         NOT NULL COMMENT '消息文本（语音输入保存的是前端传入的转写文本）',
-    input_type VARCHAR(16)  NOT NULL COMMENT '输入方式：TEXT/VOICE_TRANSCRIPT',
+    input_type VARCHAR(32)  NOT NULL COMMENT '输入方式：TEXT/VOICE_TRANSCRIPT',
     created_at DATETIME(3)  NOT NULL COMMENT '消息创建时间',
     PRIMARY KEY (msg_id),
     KEY idx_chat_message_session (session_id, msg_id)

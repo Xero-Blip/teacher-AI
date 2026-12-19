@@ -1,6 +1,8 @@
 package com.teacherai.block3.service;
 
 import com.teacherai.contract.chat.IntentSnapshotDTO;
+import com.teacherai.contract.common.BusinessException;
+import com.teacherai.contract.common.ErrorCode;
 
 import java.util.ArrayList;
 import java.util.LinkedHashSet;
@@ -70,8 +72,8 @@ public final class IntentRules {
     }
 
     /**
-     * 应用教师确认生成时提交的 snapshotOverride 微调。未提供的标量沿用当前草稿；
-     * 如果传入 keyPoints / boundMaterialIds，则以明确传入的列表为准。
+     * 应用教师确认生成时提交的 snapshotOverride 微调。字段为 null 表示未提供并沿用当前草稿；
+     * 非 null 则按明确传入的值覆盖（包括空字符串/空列表，随后由 missingFields 判定缺项）。
      */
     public static IntentSnapshotDTO applyOverride(IntentSnapshotDTO active, IntentSnapshotDTO override) {
         return applyOverride(active, override, true);
@@ -88,16 +90,31 @@ public final class IntentRules {
         if (override == null) {
             return withMissingFields(active);
         }
-        IntentSnapshotDTO merged = mergeExtracted(active, override, override.boundMaterialIds());
-        if (!needCodeDemoSpecified) {
-            boolean preservedNeedCodeDemo = active != null && active.needCodeDemo();
-            merged = new IntentSnapshotDTO(
-                    merged.topic(), merged.targetAudience(), merged.durationMinutes(),
-                    merged.keyPoints(), merged.boundMaterialIds(), preservedNeedCodeDemo,
-                    merged.missingFields(), merged.priorKnowledge(), merged.painPoint(), merged.expectedOutcome()
-            );
+        IntentSnapshotDTO base = active == null ? emptyIntent() : active;
+        String topic = override.topic() != null ? trimToNull(override.topic()) : base.topic();
+        String targetAudience = override.targetAudience() != null
+                ? trimToNull(override.targetAudience()) : base.targetAudience();
+        Integer duration = override.durationMinutes() != null
+                ? override.durationMinutes() : base.durationMinutes();
+        if (duration != null && duration <= 0) {
+            throw new BusinessException(ErrorCode.BAD_REQUEST, "课时时长 durationMinutes 必须为正整数");
         }
-        return withMissingFields(merged);
+        List<String> keyPoints = override.keyPoints() != null
+                ? sanitizeList(override.keyPoints()) : sanitizeList(base.keyPoints());
+        List<String> materials = override.boundMaterialIds() != null
+                ? sanitizeList(override.boundMaterialIds()) : sanitizeList(base.boundMaterialIds());
+        String priorKnowledge = override.priorKnowledge() != null
+                ? trimToNull(override.priorKnowledge()) : base.priorKnowledge();
+        String painPoint = override.painPoint() != null
+                ? trimToNull(override.painPoint()) : base.painPoint();
+        String expectedOutcome = override.expectedOutcome() != null
+                ? trimToNull(override.expectedOutcome()) : base.expectedOutcome();
+        boolean needCodeDemo = needCodeDemoSpecified ? override.needCodeDemo() : base.needCodeDemo();
+
+        return withMissingFields(new IntentSnapshotDTO(
+                topic, targetAudience, duration, keyPoints, materials, needCodeDemo, List.of(),
+                priorKnowledge, painPoint, expectedOutcome
+        ));
     }
 
     public static IntentSnapshotDTO withMissingFields(IntentSnapshotDTO intent) {

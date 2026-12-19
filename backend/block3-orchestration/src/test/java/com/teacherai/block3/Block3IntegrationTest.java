@@ -413,6 +413,144 @@ class Block3IntegrationTest {
     }
 
     @Test
+    @DisplayName("GENERATING 期间发言：状态保持 GENERATING、冻结快照不变，且不会被慢 LLM 阻塞收尾")
+    void messageDuringGeneratingKeepsStateAndFrozenSnapshot() throws Exception {
+        CountDownLatch entered = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        knowledgeRetrievalService.setGate(entered, release);
+        String sessionId = createReadySession();
+
+        JsonNode generated = postGeneration(sessionId, Map.of()).path("data");
+        String taskId = generated.path("taskId").asString();
+        String snapshotId = generated.path("snapshotId").asString();
+        String frozenJson = snapshotRepository.findById(snapshotId).orElseThrow().getIntentJson();
+        try {
+            assertThat(entered.await(5, TimeUnit.SECONDS)).isTrue();
+            JsonNode reply = sendMessage(sessionId,
+                    "生成期间补充：授课对象大二，45分钟，重点讲二叉树遍历。", "TEXT", List.of()).path("data");
+            assertThat(reply.path("sessionStatus").asString()).isEqualTo("GENERATING");
+            assertThat(sessionRepository.findById(sessionId).orElseThrow().getStatus())
+                    .isEqualTo(SessionStatus.GENERATING);
+            ChatIntentSnapshotEntity frozen = snapshotRepository.findById(snapshotId).orElseThrow();
+            assertThat(frozen.getIntentJson()).isEqualTo(frozenJson);
+            assertThat(frozen.getResultVersionId()).isNull();
+        } finally {
+            release.countDown();
+        }
+
+        assertThat(awaitTerminal(taskId).status()).isEqualTo(TaskStatus.SUCCEEDED);
+        assertThat(sessionRepository.findById(sessionId).orElseThrow().getStatus())
+                .isEqualTo(SessionStatus.COMPLETED);
+    }
+
+    @Test
+    @DisplayName("修复调用异常：保留原始校验错误清单，第二次修复仍能看到真实错误并成功")
+    void repairCallFailureKeepsOriginalValidationErrors() throws Exception {
+        lessonVersionService.failNextValidations(1);
+        modelAdapterClient.failNextRepairCalls(1);
+        String sessionId = createReadySession();
+        JsonNode generated = postGeneration(sessionId, Map.of()).path("data");
+        String taskId = generated.path("taskId").asString();
+        RecordingTaskEventPublisher.PublishedEvent terminal = awaitTerminal(taskId);
+
+        assertThat(terminal.status()).isEqualTo(TaskStatus.SUCCEEDED);
+        assertThat(modelAdapterClient.repairCalls()).isEqualTo(2);
+        assertThat(lessonVersionService.validateCalls()).isEqualTo(2);
+        assertThat(lessonVersionService.commitCalls()).isEqualTo(1);
+
+        List<StructuredPrompt> repairPrompts = modelAdapterClient.promptsForScene("LESSON_REPAIR");
+        assertThat(repairPrompts).hasSize(2);
+        JsonNode firstInput = objectMapper.readTree(repairPrompts.get(0).userPrompt());
+        JsonNode secondInput = objectMapper.readTree(repairPrompts.get(1).userPrompt());
+        assertThat(textList(firstInput.path("validationErrors")))
+                .anyMatch(error -> error.contains("TEST_GATE"));
+        assertThat(textList(secondInput.path("validationErrors")))
+                .anyMatch(error -> error.contains("TEST_GATE"))
+                .anyMatch(error -> error.contains("模拟定向修复调用失败"));
+    }
+
+    @Test
+    @DisplayName("显式 needCodeDemo=false 微调：可关闭当前的代码互动要求并保留其余意图字段")
+    void explicitNeedCodeDemoFalseOverrideIsApplied() throws Exception {
+        String sessionId = createSession();
+        JsonNode reply = sendMessage(sessionId,
+                "讲二叉树，大二，45分钟，重点讲遍历，请安排Python代码示例。", "TEXT", List.of()).path("data");
+        assertThat(reply.path("intent").path("needCodeDemo").asBoolean()).isTrue();
+
+        JsonNode generated = postGeneration(sessionId, Map.of(
+                "snapshotOverride", Map.of("needCodeDemo", false)
+        )).path("data");
+        String taskId = generated.path("taskId").asString();
+        String snapshotId = generated.path("snapshotId").asString();
+        assertThat(awaitTerminal(taskId).status()).isEqualTo(TaskStatus.SUCCEEDED);
+
+        JsonNode frozenIntent = objectMapper.readTree(
+                snapshotRepository.findById(snapshotId).orElseThrow().getIntentJson()
+        );
+        assertThat(frozenIntent.path("needCodeDemo").asBoolean()).isFalse();
+        assertThat(frozenIntent.path("topic").asString()).isEqualTo("二叉树");
+        assertThat(frozenIntent.path("targetAudience").asString()).isEqualTo("大二计算机专业");
+        assertThat(frozenIntent.path("durationMinutes").asInt()).isEqualTo(45);
+    }
+
+    @Test
+    @DisplayName("snapshotOverride 非法字段与非对象请求体返回 40001/40004，而不是静默回退旧值")
+    void invalidSnapshotOverrideAndNonObjectBodyAreRejected() throws Exception {
+        String sessionId = createReadySession();
+
+        mockMvc.perform(post("/api/sessions/{sessionId}/generate", sessionId)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(Map.of(
+                                "snapshotOverride", Map.of("durationMinutes", 0)))))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.code").value(40001));
+
+        mockMvc.perform(post("/api/sessions/{sessionId}/generate", sessionId)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(Map.of(
+                                "snapshotOverride", Map.of("topic", "   ")))))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.code").value(40004))
+                .andExpect(jsonPath("$.data[0]").value("topic"));
+
+        mockMvc.perform(post("/api/sessions/{sessionId}/generate", sessionId)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(Map.of(
+                                "snapshotOverride", Map.of("keyPoints", List.of())))))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.code").value(40004))
+                .andExpect(jsonPath("$.data[0]").value("keyPoints"));
+
+        mockMvc.perform(post("/api/sessions/{sessionId}/generate", sessionId)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("[]"))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.code").value(40001));
+
+        assertThat(sessionRepository.findById(sessionId).orElseThrow().getStatus())
+                .isEqualTo(SessionStatus.READY_TO_GENERATE);
+    }
+
+    @Test
+    @DisplayName("收尾补偿：快照已有 resultVersionId 但会话仍 GENERATING 时，下次确认先对账再继续")
+    void startGenerationReconcilesSessionWithCommittedSnapshot() throws Exception {
+        String sessionId = createReadySession();
+        JsonNode first = postGeneration(sessionId, Map.of()).path("data");
+        assertThat(awaitTerminal(first.path("taskId").asString()).status()).isEqualTo(TaskStatus.SUCCEEDED);
+
+        ChatSessionEntity session = sessionRepository.findById(sessionId).orElseThrow();
+        session.setStatus(SessionStatus.GENERATING);
+        session.setUpdatedAt(Instant.now());
+        sessionRepository.save(session);
+
+        JsonNode second = postGeneration(sessionId, Map.of()).path("data");
+        assertThat(awaitTerminal(second.path("taskId").asString()).status()).isEqualTo(TaskStatus.SUCCEEDED);
+        assertThat(sessionRepository.findById(sessionId).orElseThrow().getStatus())
+                .isEqualTo(SessionStatus.COMPLETED);
+        assertThat(lessonVersionService.commitCalls()).isEqualTo(2);
+    }
+
+    @Test
     @DisplayName("无证据告警：检索为空时 SSE payload 明确记录 NO_EVIDENCE_MATCHED，且候选不得编造引用")
     void noEvidenceProducesExplicitWarningAndNoCitations() throws Exception {
         knowledgeRetrievalService.setEvidence(List.of());
@@ -489,6 +627,11 @@ class Block3IntegrationTest {
         assertThat(intentInput.path("recentConversation").size()).isEqualTo(8);
         assertThat(intentInput.path("latestUserMessage").asString()).contains("第 12 轮");
         assertThat(messageRepository.count()).isEqualTo(24);
+        ChatSessionEntity session = sessionRepository.findById(sessionId).orElseThrow();
+        assertThat(session.getSummarizedUntilMsgId()).isNotNull();
+        List<com.teacherai.block3.entity.ChatMessageEntity> storedMessages =
+                messageRepository.findBySessionIdOrderByMsgIdAsc(sessionId);
+        assertThat(session.getSummarizedUntilMsgId()).isEqualTo(storedMessages.get(13).getMsgId());
     }
 
     private String createSession() throws Exception {

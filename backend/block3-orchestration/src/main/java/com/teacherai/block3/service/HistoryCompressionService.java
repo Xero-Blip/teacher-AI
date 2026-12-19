@@ -43,41 +43,71 @@ public class HistoryCompressionService {
 
     public PreparedHistory prepare(String projectId,
                                    String existingSummary,
+                                   Long summarizedUntilMsgId,
                                    List<ChatMessageDTO> history) {
         List<ChatMessageDTO> safeHistory = history == null ? List.of() : history;
         String previousSummary = existingSummary == null ? "" : existingSummary.trim();
         int recentRounds = Math.max(1, properties.getRecentTurnCount());
         int completedRounds = safeHistory.size() / 2;
-        int recentMessageCount = Math.min(safeHistory.size(), recentRounds * 2);
-        int earlyMessageCount = safeHistory.size() - recentMessageCount;
+        int cutoffIndex = Math.max(0, safeHistory.size() - recentRounds * 2);
 
         // 本次教师发言存下后才超过阈值；此刻开始压缩，保证历史 > 10 轮后立即生效。
         boolean overThreshold = completedRounds + 1 > properties.getHistoryTurnThreshold();
-        boolean shouldCompress = overThreshold && earlyMessageCount > 0;
+        boolean shouldCompress = overThreshold && cutoffIndex > 0;
 
         if (!shouldCompress) {
-            return new PreparedHistory(previousSummary, List.copyOf(safeHistory), false);
+            if (summarizedUntilMsgId == null) {
+                return new PreparedHistory(previousSummary, List.copyOf(safeHistory), null, false);
+            }
+            int contextStart = firstIndexAfterCursor(safeHistory, summarizedUntilMsgId);
+            return new PreparedHistory(
+                    previousSummary, List.copyOf(safeHistory.subList(contextStart, safeHistory.size())),
+                    summarizedUntilMsgId, false
+            );
         }
 
-        int deltaStart = 0;
-        if (!previousSummary.isBlank()) {
-            // 上一轮摘要覆盖的是“当时完整轮数 - recentRounds”之前的消息；
-            // 本轮最多只需把上一轮滑出原文窗口的那一轮（或正常情况下的 2 条消息）并入摘要。
-            int previouslyCoveredRounds = Math.max(0, completedRounds - 1 - recentRounds);
-            deltaStart = Math.min(earlyMessageCount, previouslyCoveredRounds * 2);
+        Long nextCursor = summarizedUntilMsgId;
+        int deltaStart;
+        if (nextCursor == null) {
+            if (previousSummary.isBlank()) {
+                deltaStart = 0;
+            } else {
+                // 兼容旧版本已生成 summary_text 但没有游标的会话：把旧摘要视为覆盖到本次原文窗口之前，
+                // 游标直接落在 cutoff 前一条消息，下一轮再按游标增量合并，避免重复摘要。
+                nextCursor = safeHistory.get(cutoffIndex - 1).msgId();
+                deltaStart = cutoffIndex;
+            }
+        } else {
+            deltaStart = firstIndexAfterCursor(safeHistory, nextCursor);
         }
-        List<ChatMessageDTO> delta = safeHistory.subList(deltaStart, earlyMessageCount);
+        List<ChatMessageDTO> delta = deltaStart < cutoffIndex
+                ? safeHistory.subList(deltaStart, cutoffIndex)
+                : List.of();
 
         String nextSummary = previousSummary;
         if (!delta.isEmpty()) {
             nextSummary = summarize(projectId, previousSummary, delta);
+            nextCursor = delta.getLast().msgId();
         }
         if (nextSummary.isBlank()) {
             throw new BusinessException(ErrorCode.MODEL_CALL_FAILED, "历史对话摘要生成结果为空");
         }
 
-        List<ChatMessageDTO> recentContext = List.copyOf(safeHistory.subList(earlyMessageCount, safeHistory.size()));
-        return new PreparedHistory(nextSummary, recentContext, true);
+        int contextStart = nextCursor == null
+                ? cutoffIndex
+                : firstIndexAfterCursor(safeHistory, nextCursor);
+        List<ChatMessageDTO> recentContext = List.copyOf(safeHistory.subList(contextStart, safeHistory.size()));
+        return new PreparedHistory(nextSummary, recentContext, nextCursor, true);
+    }
+
+    private int firstIndexAfterCursor(List<ChatMessageDTO> history, long cursor) {
+        for (int i = 0; i < history.size(); i++) {
+            Long msgId = history.get(i).msgId();
+            if (msgId != null && msgId > cursor) {
+                return i;
+            }
+        }
+        return history.size();
     }
 
     private String summarize(String projectId, String previousSummary, List<ChatMessageDTO> delta) {
@@ -111,6 +141,7 @@ public class HistoryCompressionService {
 
     public record PreparedHistory(String summaryText,
                                   List<ChatMessageDTO> contextMessages,
+                                  Long summarizedUntilMsgId,
                                   boolean compressed) {
     }
 }

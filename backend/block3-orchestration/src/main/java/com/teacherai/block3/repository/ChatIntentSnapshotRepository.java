@@ -7,10 +7,13 @@ import org.springframework.data.jpa.repository.Query;
 import org.springframework.data.repository.query.Param;
 
 import java.util.List;
+import java.util.Optional;
 
 public interface ChatIntentSnapshotRepository extends JpaRepository<ChatIntentSnapshotEntity, String> {
 
     List<ChatIntentSnapshotEntity> findBySessionIdOrderByCreatedAtDesc(String sessionId);
+
+    Optional<ChatIntentSnapshotEntity> findFirstBySessionIdOrderByCreatedAtDescSnapshotIdDesc(String sessionId);
 
     /**
      * 只允许从未回填结果的快照成功一次，防止迟到或重复的任务改写审计结果。

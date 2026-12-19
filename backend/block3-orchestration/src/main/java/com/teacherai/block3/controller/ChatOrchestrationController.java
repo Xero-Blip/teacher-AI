@@ -62,6 +62,9 @@ public class ChatOrchestrationController {
     public ApiResponse<GenerateLessonResponse> generateLesson(
             @PathVariable String sessionId,
             @RequestBody(required = false) JsonNode body) {
+        if (body != null && !body.isNull() && !body.isObject()) {
+            throw new BusinessException(ErrorCode.BAD_REQUEST, "请求体必须是 JSON 对象");
+        }
         IntentSnapshotDTO snapshotOverride = null;
         boolean needCodeDemoSpecified = false;
         if (body != null && body.has("snapshotOverride") && !body.get("snapshotOverride").isNull()) {

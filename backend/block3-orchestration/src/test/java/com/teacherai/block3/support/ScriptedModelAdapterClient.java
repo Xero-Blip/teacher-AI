@@ -47,6 +47,7 @@ public class ScriptedModelAdapterClient implements ModelAdapterClient {
     private final AtomicInteger repairCalls = new AtomicInteger();
     private final AtomicInteger summaryCalls = new AtomicInteger();
     private final AtomicBoolean invalidCitationOnce = new AtomicBoolean(false);
+    private final AtomicInteger failRepairCallsRemaining = new AtomicInteger();
     private final List<StructuredPrompt> structuredPrompts = new CopyOnWriteArrayList<>();
     private final List<ChatRequest> chatRequests = new CopyOnWriteArrayList<>();
     private final List<JsonNode> summaryInputs = new CopyOnWriteArrayList<>();
@@ -61,6 +62,7 @@ public class ScriptedModelAdapterClient implements ModelAdapterClient {
         repairCalls.set(0);
         summaryCalls.set(0);
         invalidCitationOnce.set(false);
+        failRepairCallsRemaining.set(0);
         structuredPrompts.clear();
         chatRequests.clear();
         summaryInputs.clear();
@@ -69,6 +71,11 @@ public class ScriptedModelAdapterClient implements ModelAdapterClient {
     /** 下一次 LESSON_GENERATE 返回一个不存在的引用，用于验证区块 3 自己的引用核验闭环。 */
     public void injectUnknownCitationOnce() {
         invalidCitationOnce.set(true);
+    }
+
+    /** 让接下来的 N 次 LESSON_REPAIR 调用抛异常，验证原始校验错误不会在重试时丢失。 */
+    public void failNextRepairCalls(int count) {
+        failRepairCallsRemaining.set(Math.max(0, count));
     }
 
     public int intentCalls() {
@@ -123,6 +130,9 @@ public class ScriptedModelAdapterClient implements ModelAdapterClient {
                 result = candidate;
             } else if ("LESSON_REPAIR".equals(scene) && targetType == LessonCandidateDTO.class) {
                 repairCalls.incrementAndGet();
+                if (failRepairCallsRemaining.getAndUpdate(current -> current > 0 ? current - 1 : 0) > 0) {
+                    throw new IllegalStateException("模拟定向修复调用失败");
+                }
                 result = defaultCandidate(input, true);
             } else {
                 result = objectMapper.readValue("{}", targetType);

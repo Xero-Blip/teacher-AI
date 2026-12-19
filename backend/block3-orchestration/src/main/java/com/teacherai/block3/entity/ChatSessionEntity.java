@@ -27,11 +27,14 @@ public class ChatSessionEntity {
     private String projectId;
 
     @Enumerated(EnumType.STRING)
-    @Column(name = "status", length = 16, nullable = false)
+    @Column(name = "status", length = 32, nullable = false)
     private SessionStatus status;
 
     @Column(name = "summary_text", columnDefinition = "TEXT")
     private String summaryText;
+
+    @Column(name = "summarized_until_msg_id")
+    private Long summarizedUntilMsgId;
 
     @Column(name = "active_intent_json", columnDefinition = "LONGTEXT", nullable = false)
     private String activeIntentJson;
@@ -87,6 +90,14 @@ public class ChatSessionEntity {
 
     public void setSummaryText(String summaryText) {
         this.summaryText = summaryText;
+    }
+
+    public Long getSummarizedUntilMsgId() {
+        return summarizedUntilMsgId;
+    }
+
+    public void setSummarizedUntilMsgId(Long summarizedUntilMsgId) {
+        this.summarizedUntilMsgId = summarizedUntilMsgId;
     }
 
     public String getActiveIntentJson() {
