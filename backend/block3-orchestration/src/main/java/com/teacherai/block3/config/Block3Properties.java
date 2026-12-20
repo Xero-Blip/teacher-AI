@@ -47,7 +47,8 @@ public class Block3Properties {
     }
 
     public void setMaxRepairAttempts(int maxRepairAttempts) {
-        this.maxRepairAttempts = maxRepairAttempts;
+        // 任务书硬上限为 2 次，配置越界时在绑定期就收敛到合法范围。
+        this.maxRepairAttempts = Math.min(2, Math.max(0, maxRepairAttempts));
     }
 
     public int getEvidenceTopK() {

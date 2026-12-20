@@ -8,6 +8,7 @@ CREATE TABLE IF NOT EXISTS chat_session (
     session_id         VARCHAR(36)  NOT NULL COMMENT '备课会话唯一 ID（sess-xxxxxxxxxxxx）',
     project_id         VARCHAR(36)  NOT NULL COMMENT '归属备课项目 ID',
     status             VARCHAR(32)  NOT NULL COMMENT '会话状态机：COLLECTING/READY_TO_GENERATE/GENERATING/COMPLETED',
+    active_snapshot_id VARCHAR(36)  NULL COMMENT '当前 GENERATING 对应的意图快照 ID（拒绝迟到任务的收尾/回滚）',
     summary_text       TEXT         NULL COMMENT '超过 10 轮后，对早期对话的模型摘要（仅用于意图提取上下文）',
     summarized_until_msg_id BIGINT  NULL COMMENT '摘要已覆盖到的最后一条 chat_message.msg_id（增量压缩游标）',
     active_intent_json LONGTEXT     NOT NULL COMMENT '当前可编辑的结构化教学意图 IntentSnapshotDTO JSON',

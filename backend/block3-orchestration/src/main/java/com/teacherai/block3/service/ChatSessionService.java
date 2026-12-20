@@ -56,6 +56,7 @@ public class ChatSessionService {
     private final IntentExtractionService intentExtractionService;
     private final HistoryCompressionService historyCompressionService;
     private final LessonOrchestrator lessonOrchestrator;
+    private final GenerationCompletionService completionService;
     private final SessionLockRegistry lockRegistry;
     private final ObjectMapper objectMapper;
     private final TransactionTemplate transactionTemplate;
@@ -68,6 +69,7 @@ public class ChatSessionService {
                               IntentExtractionService intentExtractionService,
                               HistoryCompressionService historyCompressionService,
                               LessonOrchestrator lessonOrchestrator,
+                              GenerationCompletionService completionService,
                               SessionLockRegistry lockRegistry,
                               ObjectMapper objectMapper,
                               PlatformTransactionManager transactionManager) {
@@ -79,6 +81,7 @@ public class ChatSessionService {
         this.intentExtractionService = intentExtractionService;
         this.historyCompressionService = historyCompressionService;
         this.lessonOrchestrator = lessonOrchestrator;
+        this.completionService = completionService;
         this.lockRegistry = lockRegistry;
         this.objectMapper = objectMapper;
         this.transactionTemplate = new TransactionTemplate(transactionManager);
@@ -181,6 +184,22 @@ public class ChatSessionService {
         ReentrantLock lock = lockRegistry.forSession(sessionId);
         lock.lock();
         try {
+            // 若上一代版本已提交但收尾暂时失败，先在线补偿。补偿成功时直接返回原任务，
+            // 本次请求不能再次调用 commitAndRenderHtml 生成重复版本。
+            GenerationCompletionService.RetryOutcome pendingOutcome = completionService.retryPending(sessionId);
+            if (pendingOutcome.recovered()) {
+                GenerationCompletionService.PendingCompletion recovered = pendingOutcome.pending();
+                return new GenerateLessonResponse(
+                        recovered.job().taskId(), recovered.job().snapshotId()
+                );
+            }
+            if (pendingOutcome.stillPending()) {
+                throw new BusinessException(
+                        ErrorCode.GENERATION_IN_PROGRESS,
+                        "上一课时版本已提交，正在完成会话收尾，请稍后重试"
+                );
+            }
+
             // 独立事务先提交对账结果：即使本次确认随后因意图缺项失败回滚，也不会把已生成版本
             // 留成 GENERATING。
             reconcileBeforeRead(sessionId);
@@ -212,6 +231,7 @@ public class ChatSessionService {
                 String frozenJson = writeIntent(frozen);
 
                 session.setStatus(generatingStatus);
+                session.setActiveSnapshotId(snapshotId);
                 session.setActiveIntentJson(frozenJson);
                 session.setUpdatedAt(now);
                 sessionRepository.save(session);
@@ -264,6 +284,8 @@ public class ChatSessionService {
      * 则先收敛为 COMPLETED，避免刷新后仍显示生成中或误返回 40903。
      */
     private void reconcileBeforeRead(String sessionId) {
+        // 在线补偿已提交但尚未完成快照回填/会话收尾的版本；失败时保留 pending，下一次读取/确认会再试。
+        completionService.retryPending(sessionId);
         Boolean generating = transactionTemplate.execute(status ->
                 requireOwnedSession(sessionId).getStatus() == SessionStatus.GENERATING
         );
@@ -290,6 +312,7 @@ public class ChatSessionService {
             return;
         }
         session.setStatus(SessionStateMachine.transition(session.getStatus(), SessionStatus.COMPLETED));
+        session.setActiveSnapshotId(null);
         session.setUpdatedAt(Instant.now());
         sessionRepository.save(session);
     }
@@ -347,6 +370,7 @@ public class ChatSessionService {
                     session.setStatus(SessionStateMachine.afterGenerationFailed(
                             session.getStatus(), intentComplete
                     ));
+                    session.setActiveSnapshotId(null);
                     session.setUpdatedAt(Instant.now());
                     sessionRepository.save(session);
                 }

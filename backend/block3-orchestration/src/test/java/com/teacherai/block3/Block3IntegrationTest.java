@@ -6,7 +6,10 @@ import com.teacherai.block3.repository.ChatIntentSnapshotRepository;
 import com.teacherai.block3.repository.ChatMessageRepository;
 import com.teacherai.block3.repository.ChatSessionRepository;
 import com.teacherai.block3.service.GenerationRecoveryRunner;
+import com.teacherai.block3.service.GenerationCompletionService;
 import com.teacherai.block3.service.IntentRules;
+import com.teacherai.block3.service.LessonOrchestrator;
+import com.teacherai.block3.service.SnapshotResultAttacher;
 import com.teacherai.block3.support.FakeKnowledgeRetrievalService;
 import com.teacherai.block3.support.FakeLessonVersionService;
 import com.teacherai.block3.support.FakeProjectOwnershipChecker;
@@ -26,6 +29,7 @@ import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
 import org.springframework.http.MediaType;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.MvcResult;
+import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.support.TransactionTemplate;
 import tools.jackson.databind.JsonNode;
@@ -42,6 +46,9 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.doCallRealMethod;
+import static org.mockito.Mockito.doThrow;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
@@ -86,8 +93,14 @@ class Block3IntegrationTest {
     @Autowired
     private ChatIntentSnapshotRepository snapshotRepository;
 
+    @MockitoSpyBean
+    private SnapshotResultAttacher snapshotResultAttacher;
+
     @Autowired
     private GenerationRecoveryRunner generationRecoveryRunner;
+
+    @Autowired
+    private GenerationCompletionService completionService;
 
     @Autowired
     private PlatformTransactionManager transactionManager;
@@ -551,6 +564,113 @@ class Block3IntegrationTest {
     }
 
     @Test
+    @DisplayName("迟到旧任务：快照结果已回填但会话属于新任务时，旧任务不得 COMPLETE 或回滚新任务")
+    void lateOldTaskCannotCompleteOrRollbackNewerGeneration() throws Exception {
+        String sessionId = createReadySession();
+        ChatSessionEntity session = sessionRepository.findById(sessionId).orElseThrow();
+        String intentJson = session.getActiveIntentJson();
+        Instant oldTime = Instant.now().minusSeconds(60);
+        session.setStatus(SessionStatus.GENERATING);
+        session.setActiveSnapshotId("snap-old-A");
+        session.setUpdatedAt(oldTime);
+        sessionRepository.save(session);
+        snapshotRepository.save(new ChatIntentSnapshotEntity(
+                "snap-old-A", sessionId, "proj-test", intentJson, "task-old-A", oldTime
+        ));
+        new TransactionTemplate(transactionManager).executeWithoutResult(status ->
+                snapshotRepository.attachResultVersion("snap-old-A", "ver-old-A")
+        );
+
+        CountDownLatch entered = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        knowledgeRetrievalService.setGate(entered, release);
+        JsonNode generatedB = postGeneration(sessionId, Map.of()).path("data");
+        String taskB = generatedB.path("taskId").asString();
+        String snapshotB = generatedB.path("snapshotId").asString();
+        LessonOrchestrator.GenerationJob oldJob = new LessonOrchestrator.GenerationJob(
+                sessionId, "proj-test", "task-old-A", "snap-old-A", null
+        );
+        try {
+            assertThat(entered.await(5, TimeUnit.SECONDS)).isTrue();
+            completionService.rollbackSession(oldJob);
+            assertThat(sessionRepository.findById(sessionId).orElseThrow().getStatus())
+                    .isEqualTo(SessionStatus.GENERATING);
+            assertThat(sessionRepository.findById(sessionId).orElseThrow().getActiveSnapshotId())
+                    .isEqualTo(snapshotB);
+
+            completionService.completeSession(oldJob, "ver-old-A");
+            ChatSessionEntity stillRunning = sessionRepository.findById(sessionId).orElseThrow();
+            assertThat(stillRunning.getStatus()).isEqualTo(SessionStatus.GENERATING);
+            assertThat(stillRunning.getActiveSnapshotId()).isEqualTo(snapshotB);
+
+            mockMvc.perform(post("/api/sessions/{sessionId}/generate", sessionId)
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content("{}"))
+                    .andExpect(status().isConflict())
+                    .andExpect(jsonPath("$.code").value(40903));
+        } finally {
+            release.countDown();
+        }
+
+        assertThat(awaitTerminal(taskB).status()).isEqualTo(TaskStatus.SUCCEEDED);
+        ChatSessionEntity finished = sessionRepository.findById(sessionId).orElseThrow();
+        assertThat(finished.getStatus()).isEqualTo(SessionStatus.COMPLETED);
+        assertThat(finished.getActiveSnapshotId()).isNull();
+        assertThat(snapshotRepository.findById(snapshotB).orElseThrow().getResultVersionId()).isNotBlank();
+    }
+
+    @Test
+    @DisplayName("在线补偿读取：快照回填连续失败后恢复，GET messages 即可关联原版本且不重复提交")
+    void pendingCompletionRecoversOnMessageReadWithoutDuplicateCommit() throws Exception {
+        failNextAttachResultTwice();
+        String sessionId = createReadySession();
+        JsonNode generated = postGeneration(sessionId, Map.of()).path("data");
+        String taskId = generated.path("taskId").asString();
+        String snapshotId = generated.path("snapshotId").asString();
+        awaitPending(sessionId);
+
+        assertThat(snapshotRepository.findById(snapshotId).orElseThrow().getResultVersionId()).isNull();
+        ChatSessionEntity before = sessionRepository.findById(sessionId).orElseThrow();
+        assertThat(before.getStatus()).isEqualTo(SessionStatus.GENERATING);
+        assertThat(before.getActiveSnapshotId()).isEqualTo(snapshotId);
+        assertThat(taskPublisher.events(taskId).stream()
+                .noneMatch(event -> event.status() == TaskStatus.SUCCEEDED
+                        || event.status() == TaskStatus.FAILED)).isTrue();
+
+        JsonNode messages = getMessages(sessionId);
+        assertThat(messages.path("data").path("status").asString()).isEqualTo("COMPLETED");
+        assertThat(completionService.pendingFor(sessionId)).isEmpty();
+        assertThat(snapshotRepository.findById(snapshotId).orElseThrow().getResultVersionId()).isNotBlank();
+        assertThat(sessionRepository.findById(sessionId).orElseThrow().getActiveSnapshotId()).isNull();
+        assertThat(lessonVersionService.commitCalls()).isEqualTo(1);
+        assertThat(awaitTerminal(taskId).status()).isEqualTo(TaskStatus.SUCCEEDED);
+        assertThat(payloadMap(awaitTerminal(taskId)).get("sessionFinalized")).isEqualTo(true);
+    }
+
+    @Test
+    @DisplayName("在线补偿确认：待收尾版本恢复后再次 generate 返回原任务且不重复提交版本")
+    void pendingCompletionRecoversOnGenerateWithoutDuplicateCommit() throws Exception {
+        failNextAttachResultTwice();
+        String sessionId = createReadySession();
+        JsonNode first = postGeneration(sessionId, Map.of()).path("data");
+        String originalTaskId = first.path("taskId").asString();
+        String originalSnapshotId = first.path("snapshotId").asString();
+        awaitPending(sessionId);
+
+        JsonNode second = postGeneration(sessionId, Map.of()).path("data");
+
+        assertThat(second.path("taskId").asString()).isEqualTo(originalTaskId);
+        assertThat(second.path("snapshotId").asString()).isEqualTo(originalSnapshotId);
+        assertThat(lessonVersionService.commitCalls()).isEqualTo(1);
+        assertThat(completionService.pendingFor(sessionId)).isEmpty();
+        ChatSessionEntity completed = sessionRepository.findById(sessionId).orElseThrow();
+        assertThat(completed.getStatus()).isEqualTo(SessionStatus.COMPLETED);
+        assertThat(completed.getActiveSnapshotId()).isNull();
+        assertThat(snapshotRepository.findById(originalSnapshotId).orElseThrow().getResultVersionId()).isNotBlank();
+        assertThat(awaitTerminal(originalTaskId).status()).isEqualTo(TaskStatus.SUCCEEDED);
+    }
+
+    @Test
     @DisplayName("无证据告警：检索为空时 SSE payload 明确记录 NO_EVIDENCE_MATCHED，且候选不得编造引用")
     void noEvidenceProducesExplicitWarningAndNoCitations() throws Exception {
         knowledgeRetrievalService.setEvidence(List.of());
@@ -694,6 +814,23 @@ class Block3IntegrationTest {
 
     private RecordingTaskEventPublisher.PublishedEvent awaitTerminal(String taskId) {
         return taskPublisher.awaitTerminal(taskId, Duration.ofSeconds(10));
+    }
+
+    private void failNextAttachResultTwice() {
+        doThrow(new RuntimeException("模拟快照回填失败 1"))
+                .doThrow(new RuntimeException("模拟快照回填失败 2"))
+                .doCallRealMethod()
+                .when(snapshotResultAttacher).attachIfAbsent(anyString(), anyString());
+    }
+
+    private void awaitPending(String sessionId) throws InterruptedException {
+        long deadline = System.nanoTime() + Duration.ofSeconds(5).toNanos();
+        while (completionService.pendingFor(sessionId).isEmpty() && System.nanoTime() < deadline) {
+            Thread.sleep(20);
+        }
+        assertThat(completionService.pendingFor(sessionId))
+                .as("等待在线收尾 pending 记录超时")
+                .isPresent();
     }
 
     private List<String> textList(JsonNode array) {

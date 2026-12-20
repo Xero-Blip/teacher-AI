@@ -30,6 +30,9 @@ public class ChatSessionEntity {
     @Column(name = "status", length = 32, nullable = false)
     private SessionStatus status;
 
+    @Column(name = "active_snapshot_id", length = 36)
+    private String activeSnapshotId;
+
     @Column(name = "summary_text", columnDefinition = "TEXT")
     private String summaryText;
 
@@ -82,6 +85,14 @@ public class ChatSessionEntity {
 
     public void setStatus(SessionStatus status) {
         this.status = status;
+    }
+
+    public String getActiveSnapshotId() {
+        return activeSnapshotId;
+    }
+
+    public void setActiveSnapshotId(String activeSnapshotId) {
+        this.activeSnapshotId = activeSnapshotId;
     }
 
     public String getSummaryText() {

@@ -2,12 +2,7 @@ package com.teacherai.block3.service;
 
 import com.teacherai.block3.config.Block3Configuration;
 import com.teacherai.block3.config.Block3Properties;
-import com.teacherai.block3.entity.ChatSessionEntity;
-import com.teacherai.block3.repository.ChatIntentSnapshotRepository;
-import com.teacherai.block3.repository.ChatSessionRepository;
-import com.teacherai.block3.state.SessionStateMachine;
 import com.teacherai.contract.chat.IntentSnapshotDTO;
-import com.teacherai.contract.chat.SessionStatus;
 import com.teacherai.contract.common.BusinessException;
 import com.teacherai.contract.common.ErrorCode;
 import com.teacherai.contract.knowledge.EvidenceChunkDTO;
@@ -26,11 +21,8 @@ import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.scheduling.concurrent.ThreadPoolTaskExecutor;
 import org.springframework.stereotype.Service;
-import org.springframework.transaction.PlatformTransactionManager;
-import org.springframework.transaction.support.TransactionTemplate;
 import tools.jackson.databind.ObjectMapper;
 
-import java.time.Instant;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -61,10 +53,8 @@ public class LessonOrchestrator {
     private final PromptTemplateLoader promptTemplateLoader;
     private final LessonCandidateValidator candidateValidator;
     private final Block3Properties properties;
-    private final ChatSessionRepository sessionRepository;
-    private final ChatIntentSnapshotRepository snapshotRepository;
+    private final GenerationCompletionService completionService;
     private final ObjectMapper objectMapper;
-    private final TransactionTemplate transactionTemplate;
     private final ThreadPoolTaskExecutor executor;
 
     public LessonOrchestrator(ModelAdapterClient modelAdapterClient,
@@ -74,10 +64,8 @@ public class LessonOrchestrator {
                               PromptTemplateLoader promptTemplateLoader,
                               LessonCandidateValidator candidateValidator,
                               Block3Properties properties,
-                              ChatSessionRepository sessionRepository,
-                              ChatIntentSnapshotRepository snapshotRepository,
+                              GenerationCompletionService completionService,
                               ObjectMapper objectMapper,
-                              PlatformTransactionManager transactionManager,
                               @Qualifier(Block3Configuration.ORCHESTRATION_EXECUTOR_BEAN)
                               ThreadPoolTaskExecutor executor) {
         this.modelAdapterClient = modelAdapterClient;
@@ -87,10 +75,8 @@ public class LessonOrchestrator {
         this.promptTemplateLoader = promptTemplateLoader;
         this.candidateValidator = candidateValidator;
         this.properties = properties;
-        this.sessionRepository = sessionRepository;
-        this.snapshotRepository = snapshotRepository;
+        this.completionService = completionService;
         this.objectMapper = objectMapper;
-        this.transactionTemplate = new TransactionTemplate(transactionManager);
         this.executor = executor;
     }
 
@@ -150,13 +136,13 @@ public class LessonOrchestrator {
                 throw new IllegalStateException("课时版本提交服务未返回有效 versionId");
             }
             try {
-                completeSession(job, commit.versionId());
+                completionService.completeSession(job, commit.versionId());
                 sessionCompleted = true;
             } catch (RuntimeException completionFailure) {
                 // 版本已由区块 4 提交，不能把会话退回 READY 触发重复生成；先重试收尾。
                 log.error("Block3 任务 {} 版本已提交但会话收尾失败，准备重试", job.taskId(), completionFailure);
                 try {
-                    completeSession(job, commit.versionId());
+                    completionService.completeSession(job, commit.versionId());
                     sessionCompleted = true;
                 } catch (RuntimeException retryFailure) {
                     log.error("Block3 任务 {} 会话收尾重试仍失败", job.taskId(), retryFailure);
@@ -173,10 +159,19 @@ public class LessonOrchestrator {
             }
             state.progress = 100;
             if (!sessionCompleted) {
-                // 不能对外上报 SUCCEEDED 却把 DB 留在 GENERATING；保留已提交版本信息，
-                // 以 FAILED 终态明确告知收尾失败。下次 startGeneration 会先按快照 resultVersionId 对账。
-                failTaskQuietly(job.taskId(), state, evidence.size(), successPayload,
-                        "课时版本 " + commit.versionId() + " 已提交，但会话状态收尾失败，请刷新会话后重试");
+                // 不能对外上报 SUCCEEDED 却把 DB 留在 GENERATING；把已提交版本交给在线补偿表。
+                // 读取消息/意图或再次确认生成会重试原版本收尾，无需再次调用 commitAndRenderHtml。
+                completionService.registerPending(job, commit, successPayload);
+                try {
+                    taskEventPublisher.updateProgress(
+                            job.taskId(), TaskStatus.RUNNING, 100,
+                            "课时版本已提交，会话收尾等待重试；刷新或再次确认生成时会自动补偿",
+                            successPayload
+                    );
+                } catch (RuntimeException pendingNoticeFailure) {
+                    log.error("Block3 任务 {} 登记在线收尾补偿成功，但推送等待提示失败",
+                            job.taskId(), pendingNoticeFailure);
+                }
                 return;
             }
             String successMessage = "课时 v" + commit.versionNo() + " 已生成完毕，可前往预览区查看";
@@ -190,7 +185,7 @@ public class LessonOrchestrator {
         } catch (InterruptedException interrupted) {
             Thread.currentThread().interrupt();
             if (!sessionCompleted) {
-                rollbackSessionQuietly(job);
+                completionService.rollbackSession(job);
             }
             failTaskQuietly(job.taskId(), state, state.evidenceCount, committedPayload(state, commit),
                     "课时编排被中断");
@@ -201,7 +196,7 @@ public class LessonOrchestrator {
                 log.error("Block3 任务 {} 编排失败: {}", job.taskId(), failure.getMessage(), failure);
             }
             if (!sessionCompleted) {
-                rollbackSessionQuietly(job);
+                completionService.rollbackSession(job);
             }
             failTaskQuietly(job.taskId(), state, state.evidenceCount, committedPayload(state, commit),
                     "课时编排失败: " + readableMessage(failure));
@@ -260,7 +255,8 @@ public class LessonOrchestrator {
         candidate = candidateValidator.normalizeCitations(candidate);
         List<String> errors = collectValidationErrors(candidate, evidence, job.snapshot());
         state.validationAttempts = 1;
-        int maxRepairs = Math.max(0, properties.getMaxRepairAttempts());
+        // 任务书硬上限：无论 properties 被配置成多大，有效修复次数只能是 0~2。
+        int maxRepairs = Math.min(2, Math.max(0, properties.getMaxRepairAttempts()));
 
         while (!errors.isEmpty() && state.repairs < maxRepairs) {
             ensureNotInterrupted();
@@ -358,61 +354,6 @@ public class LessonOrchestrator {
             throw new BusinessException(ErrorCode.MODEL_CALL_FAILED, "定向修复生成结果为空");
         }
         return repaired;
-    }
-
-    private void completeSession(GenerationJob job, String versionId) {
-        // 先回填快照结果，再在另一个事务中对会话行加锁并推进状态。异步收尾不参与 JVM 会话锁，
-        // 避免被同会话正在进行的慢 LLM 发言阻塞；行锁保证不乱序覆盖教师发言事务写入的状态。
-        Boolean attached = transactionTemplate.execute(status -> {
-            int changed = snapshotRepository.attachResultVersion(job.snapshotId(), versionId);
-            if (changed == 1) {
-                return true;
-            }
-            var existing = snapshotRepository.findById(job.snapshotId()).orElse(null);
-            return existing != null && versionId.equals(existing.getResultVersionId());
-        });
-        if (!Boolean.TRUE.equals(attached)) {
-            throw new IllegalStateException("意图快照不存在或已回填其他版本: " + job.snapshotId());
-        }
-
-        transactionTemplate.executeWithoutResult(status -> {
-            ChatSessionEntity session = sessionRepository.findByIdForUpdate(job.sessionId())
-                    .orElseThrow(() -> new BusinessException(
-                            ErrorCode.SESSION_NOT_FOUND, "备课会话不存在: " + job.sessionId()
-                    ));
-            if (session.getStatus() == SessionStatus.COMPLETED) {
-                return;
-            }
-            SessionStatus next = SessionStateMachine.afterGenerationSucceeded(session.getStatus());
-            session.setStatus(next);
-            session.setUpdatedAt(Instant.now());
-            sessionRepository.save(session);
-        });
-    }
-
-    private void rollbackSessionQuietly(GenerationJob job) {
-        try {
-            transactionTemplate.executeWithoutResult(status -> {
-                ChatSessionEntity session = sessionRepository.findByIdForUpdate(job.sessionId()).orElse(null);
-                if (session != null && session.getStatus() == SessionStatus.GENERATING) {
-                    boolean intentComplete;
-                    try {
-                        intentComplete = IntentRules.withMissingFields(objectMapper.readValue(
-                                session.getActiveIntentJson(), IntentSnapshotDTO.class
-                        )).missingFields().isEmpty();
-                    } catch (RuntimeException malformedIntent) {
-                        intentComplete = false;
-                    }
-                    session.setStatus(SessionStateMachine.afterGenerationFailed(
-                            session.getStatus(), intentComplete
-                    ));
-                    session.setUpdatedAt(Instant.now());
-                    sessionRepository.save(session);
-                }
-            });
-        } catch (RuntimeException rollbackFailure) {
-            log.error("Block3 任务 {} 回滚会话 {} 失败", job.taskId(), job.sessionId(), rollbackFailure);
-        }
     }
 
     private void failTaskQuietly(String taskId,

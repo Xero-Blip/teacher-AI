@@ -115,6 +115,7 @@ public class GenerationRecoveryRunner implements ApplicationRunner {
                     );
                 }
                 session.setStatus(target);
+                session.setActiveSnapshotId(null);
                 session.setUpdatedAt(Instant.now());
                 sessionRepository.save(session);
                 return new RecoveryPlan(
