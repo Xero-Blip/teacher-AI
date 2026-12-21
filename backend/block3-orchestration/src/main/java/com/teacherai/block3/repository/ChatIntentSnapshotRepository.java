@@ -1,6 +1,7 @@
 package com.teacherai.block3.repository;
 
 import com.teacherai.block3.entity.ChatIntentSnapshotEntity;
+import com.teacherai.block3.entity.ChatSessionEntity;
 import org.springframework.data.jpa.repository.JpaRepository;
 import org.springframework.data.jpa.repository.Modifying;
 import org.springframework.data.jpa.repository.Query;
@@ -14,6 +15,14 @@ public interface ChatIntentSnapshotRepository extends JpaRepository<ChatIntentSn
     List<ChatIntentSnapshotEntity> findBySessionIdOrderByCreatedAtDesc(String sessionId);
 
     Optional<ChatIntentSnapshotEntity> findFirstBySessionIdOrderByCreatedAtDescSnapshotIdDesc(String sessionId);
+
+    default Optional<ChatIntentSnapshotEntity> findCurrent(ChatSessionEntity session) {
+        String active = session.getActiveSnapshotId();
+        if (active == null) {
+            return findFirstBySessionIdOrderByCreatedAtDescSnapshotIdDesc(session.getSessionId());
+        }
+        return findById(active).filter(snapshot -> session.getSessionId().equals(snapshot.getSessionId()));
+    }
 
     /**
      * 只允许从未回填结果的快照成功一次，防止迟到或重复的任务改写审计结果。

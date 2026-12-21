@@ -5,8 +5,8 @@ import com.teacherai.block3.entity.ChatSessionEntity;
 import com.teacherai.block3.repository.ChatIntentSnapshotRepository;
 import com.teacherai.block3.repository.ChatMessageRepository;
 import com.teacherai.block3.repository.ChatSessionRepository;
-import com.teacherai.block3.service.GenerationRecoveryRunner;
 import com.teacherai.block3.service.GenerationCompletionService;
+import com.teacherai.block3.service.GenerationRecoveryRunner;
 import com.teacherai.block3.service.IntentRules;
 import com.teacherai.block3.service.LessonOrchestrator;
 import com.teacherai.block3.service.SnapshotResultAttacher;
@@ -17,19 +17,23 @@ import com.teacherai.block3.support.RecordingTaskEventPublisher;
 import com.teacherai.block3.support.ScriptedModelAdapterClient;
 import com.teacherai.contract.chat.IntentSnapshotDTO;
 import com.teacherai.contract.chat.SessionStatus;
+import com.teacherai.contract.lesson.BlockType;
+import com.teacherai.contract.lesson.LessonBlockDTO;
 import com.teacherai.contract.lesson.LessonCandidateDTO;
 import com.teacherai.contract.model.StructuredPrompt;
 import com.teacherai.contract.task.TaskStatus;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
 import org.springframework.http.MediaType;
+import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.MvcResult;
-import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.support.TransactionTemplate;
 import tools.jackson.databind.JsonNode;
@@ -39,16 +43,23 @@ import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.argThat;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doCallRealMethod;
+import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.reset;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
@@ -72,7 +83,7 @@ class Block3IntegrationTest {
     @Autowired
     private FakeProjectOwnershipChecker ownershipChecker;
 
-    @Autowired
+    @MockitoSpyBean
     private RecordingTaskEventPublisher taskPublisher;
 
     @Autowired
@@ -81,10 +92,10 @@ class Block3IntegrationTest {
     @Autowired
     private FakeLessonVersionService lessonVersionService;
 
-    @Autowired
+    @MockitoSpyBean
     private ScriptedModelAdapterClient modelAdapterClient;
 
-    @Autowired
+    @MockitoSpyBean
     private ChatSessionRepository sessionRepository;
 
     @Autowired
@@ -104,6 +115,9 @@ class Block3IntegrationTest {
 
     @Autowired
     private PlatformTransactionManager transactionManager;
+
+    @MockitoSpyBean
+    private LessonOrchestrator orchestrator;
 
     @BeforeEach
     void resetState() {
@@ -311,6 +325,7 @@ class Block3IntegrationTest {
                 snapshotRepository.attachResultVersion("snap-orphan-completed", "ver-orphan-completed")
         );
 
+        failSuccessOnce();
         assertThat(generationRecoveryRunner.recoverOrphanedSessions()).isEqualTo(3);
         assertThat(sessionRepository.findById(completeOrphan).orElseThrow().getStatus())
                 .isEqualTo(SessionStatus.READY_TO_GENERATE);
@@ -324,6 +339,9 @@ class Block3IntegrationTest {
                         && payloadMap(event).get("reason").equals("RECOVERED_AFTER_RESTART"));
         assertThat(taskPublisher.events("task-orphan-incomplete"))
                 .anyMatch(event -> event.status() == TaskStatus.FAILED);
+        completionService.retryOutstanding();
+        assertSuccess("task-orphan-completed", "ver-orphan-completed");
+        assertThat(lessonVersionService.commitCalls()).isZero();
         assertThat(taskPublisher.events("task-orphan-completed"))
                 .noneMatch(event -> event.status() == TaskStatus.FAILED);
     }
@@ -569,7 +587,7 @@ class Block3IntegrationTest {
         String sessionId = createReadySession();
         ChatSessionEntity session = sessionRepository.findById(sessionId).orElseThrow();
         String intentJson = session.getActiveIntentJson();
-        Instant oldTime = Instant.now().minusSeconds(60);
+        Instant oldTime = Instant.now().plusSeconds(60);
         session.setStatus(SessionStatus.GENERATING);
         session.setActiveSnapshotId("snap-old-A");
         session.setUpdatedAt(oldTime);
@@ -592,7 +610,10 @@ class Block3IntegrationTest {
         );
         try {
             assertThat(entered.await(5, TimeUnit.SECONDS)).isTrue();
+            doThrow(new IllegalStateException("数据库暂不可用")).when(sessionRepository).findByIdForUpdate(sessionId);
             completionService.rollbackSession(oldJob);
+            reset(sessionRepository);
+            getMessages(sessionId);
             assertThat(sessionRepository.findById(sessionId).orElseThrow().getStatus())
                     .isEqualTo(SessionStatus.GENERATING);
             assertThat(sessionRepository.findById(sessionId).orElseThrow().getActiveSnapshotId())
@@ -814,6 +835,129 @@ class Block3IntegrationTest {
 
     private RecordingTaskEventPublisher.PublishedEvent awaitTerminal(String taskId) {
         return taskPublisher.awaitTerminal(taskId, Duration.ofSeconds(10));
+    }
+
+    @Test
+    void startupRecoveryIgnoresLaterTimestampOnOldResult() throws Exception {
+        String id = createReadySession();
+        ChatSessionEntity session = sessionRepository.findById(id).orElseThrow();
+        session.setStatus(SessionStatus.GENERATING);
+        session.setActiveSnapshotId("active");
+        sessionRepository.save(session);
+        Instant now = Instant.now();
+        snapshotRepository.save(new ChatIntentSnapshotEntity("active", id, session.getProjectId(),
+                session.getActiveIntentJson(), "active-task", now));
+        snapshotRepository.save(new ChatIntentSnapshotEntity("old", id, session.getProjectId(),
+                session.getActiveIntentJson(), "old-task", now.plusSeconds(10)));
+        new TransactionTemplate(transactionManager).executeWithoutResult(status ->
+                snapshotRepository.attachResultVersion("old", "old-version"));
+
+        assertThat(generationRecoveryRunner.recoverOrphanedSessions()).isOne();
+        assertThat(sessionRepository.findById(id).orElseThrow().getStatus()).isEqualTo(SessionStatus.READY_TO_GENERATE);
+        assertThat(awaitTerminal("active-task").status()).isEqualTo(TaskStatus.FAILED);
+        assertThat(taskPublisher.events("old-task")).isEmpty();
+    }
+
+    @Test
+    void firstSuccessNoticeFailureDoesNotTurnCommittedVersionIntoFailure() throws Exception {
+        failSuccessOnce();
+        String id = createReadySession();
+        JsonNode first = postGeneration(id, Map.of()).path("data");
+        awaitPending(id);
+        getMessages(id);
+        String taskId = first.path("taskId").asString();
+        assertSuccess(taskId, snapshotRepository.findById(first.path("snapshotId").asString())
+                .orElseThrow().getResultVersionId());
+        assertThat(taskPublisher.events(taskId)).noneMatch(event -> event.status() == TaskStatus.FAILED);
+        assertThat(lessonVersionService.commitCalls()).isOne();
+    }
+
+    @Test
+    void lateNotificationCannotReplaceAnotherTaskForSameSession() {
+        doThrow(new IllegalStateException("通知服务离线")).doThrow(new IllegalStateException("仍离线"))
+                .doCallRealMethod().when(taskPublisher)
+                .updateProgress(anyString(), eq(TaskStatus.SUCCEEDED), eq(100), anyString(), any());
+        for (String task : List.of("new", "old")) {
+            completionService.publishSuccess("same-session", task, "snap-" + task, task, "完成",
+                    Map.of("versionId", task, "previewUrl", "/api/versions/" + task + "/preview"));
+        }
+        completionService.retryOutstanding();
+        completionService.retryOutstanding();
+        for (String task : List.of("new", "old")) {
+            assertSuccess(task, task);
+            assertThat(taskPublisher.events(task)).hasSize(1);
+        }
+    }
+
+    private void failSuccessOnce() {
+        doThrow(new IllegalStateException("首次通知失败")).doCallRealMethod()
+                .when(taskPublisher).updateProgress(anyString(), eq(TaskStatus.SUCCEEDED), eq(100), anyString(), any());
+    }
+
+    private void assertSuccess(String taskId, String versionId) {
+        var terminal = awaitTerminal(taskId);
+        assertThat(terminal.status()).isEqualTo(TaskStatus.SUCCEEDED);
+        assertThat(payloadMap(terminal)).containsEntry("versionId", versionId)
+                .containsEntry("previewUrl", "/api/versions/" + versionId + "/preview");
+    }
+
+    @Test
+    void failedSuccessNotificationRetriesWithoutAnotherCommit() throws Exception {
+        failNextAttachResultTwice();
+        failSuccessOnce();
+        String id = createReadySession();
+        JsonNode first = postGeneration(id, Map.of()).path("data");
+        awaitPending(id);
+        getMessages(id);
+        assertThat(completionService.pendingFor(id)).isPresent();
+        assertThat(postGeneration(id, Map.of()).path("data")).isEqualTo(first);
+        assertSuccess(first.path("taskId").asString(), snapshotRepository
+                .findById(first.path("snapshotId").asString()).orElseThrow().getResultVersionId());
+        assertThat(completionService.pendingFor(id)).isEmpty();
+        assertThat(lessonVersionService.commitCalls()).isOne();
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void rollbackRetriesAfterDatabaseRecovery(boolean rejected) throws Exception {
+        String id = createReadySession();
+        doThrow(new IllegalStateException("回滚写入失败")).when(sessionRepository)
+                .save(argThat((ChatSessionEntity row) -> row.getStatus() == SessionStatus.READY_TO_GENERATE));
+        if (rejected) {
+            doThrow(new RejectedExecutionException()).doCallRealMethod()
+                    .when(orchestrator).submitGeneration(any());
+            mockMvc.perform(post("/api/sessions/{sessionId}/generate", id)
+                    .contentType(MediaType.APPLICATION_JSON).content("{}")).andExpect(status().is5xxServerError());
+        } else {
+            lessonVersionService.failNextValidations(3);
+            postGeneration(id, Map.of());
+        }
+        String taskId = snapshotRepository.findBySessionIdOrderByCreatedAtDesc(id).getFirst().getTaskId();
+        assertThat(awaitTerminal(taskId).status()).isEqualTo(TaskStatus.FAILED);
+        assertThat(sessionRepository.findById(id).orElseThrow().getStatus()).isEqualTo(SessionStatus.GENERATING);
+        reset(sessionRepository);
+        JsonNode next = postGeneration(id, Map.of()).path("data");
+        assertThat(awaitTerminal(next.path("taskId").asString()).status()).isEqualTo(TaskStatus.SUCCEEDED);
+        assertThat(lessonVersionService.commitCalls()).isOne();
+    }
+
+    @Test
+    void missingSectionsAndNullBlockReachRepairAfterCitationCleanup() throws Exception {
+        String id = createReadySession();
+        var knowledge = new LessonBlockDTO("blk_kp_01",
+                BlockType.KNOWLEDGE, "知识", "正文", null, List.of(" chunk-1 "));
+        var draft = new LessonCandidateDTO("课时", List.of("目标"), "学生", 45,
+                Arrays.asList(null, knowledge));
+        doReturn(draft).when(modelAdapterClient).generateStructured(
+                argThat(prompt -> "LESSON_GENERATE".equals(prompt.scene())), eq(LessonCandidateDTO.class));
+        String taskId = postGeneration(id, Map.of()).path("data").path("taskId").asString();
+        assertThat(awaitTerminal(taskId).status()).isEqualTo(TaskStatus.SUCCEEDED);
+        var repair = modelAdapterClient.promptsForScene("LESSON_REPAIR").getFirst();
+        assertThat(textList(objectMapper.readTree(repair.userPrompt()).path("validationErrors")))
+                .anyMatch(error -> error.contains("块为空"))
+                .anyMatch(error -> error.contains("INTRO"))
+                .anyMatch(error -> error.contains("SUMMARY"));
+        assertThat(lessonVersionService.commitCalls()).isOne();
     }
 
     private void failNextAttachResultTwice() {

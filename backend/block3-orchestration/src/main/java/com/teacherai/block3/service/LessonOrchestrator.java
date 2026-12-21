@@ -175,19 +175,14 @@ public class LessonOrchestrator {
                 return;
             }
             String successMessage = "课时 v" + commit.versionNo() + " 已生成完毕，可前往预览区查看";
-            try {
-                taskEventPublisher.updateProgress(job.taskId(), TaskStatus.SUCCEEDED, 100, successMessage, successPayload);
-            } catch (RuntimeException publishFailure) {
-                log.error("Block3 任务 {} 版本已提交但完成通知失败", job.taskId(), publishFailure);
-                failTaskQuietly(job.taskId(), state, evidence.size(), successPayload,
-                        "课时版本已生成，但完成通知失败: " + readableMessage(publishFailure));
-            }
+            completionService.publishSuccess(job.sessionId(), job.taskId(), job.snapshotId(),
+                    commit.versionId(), successMessage, successPayload);
         } catch (InterruptedException interrupted) {
             Thread.currentThread().interrupt();
             if (!sessionCompleted) {
                 completionService.rollbackSession(job);
             }
-            failTaskQuietly(job.taskId(), state, state.evidenceCount, committedPayload(state, commit),
+            publishTaskFailure(job, state, state.evidenceCount, committedPayload(state, commit),
                     "课时编排被中断");
         } catch (Exception failure) {
             if (failure instanceof LessonValidationException) {
@@ -198,7 +193,7 @@ public class LessonOrchestrator {
             if (!sessionCompleted) {
                 completionService.rollbackSession(job);
             }
-            failTaskQuietly(job.taskId(), state, state.evidenceCount, committedPayload(state, commit),
+            publishTaskFailure(job, state, state.evidenceCount, committedPayload(state, commit),
                     "课时编排失败: " + readableMessage(failure));
         }
     }
@@ -356,22 +351,16 @@ public class LessonOrchestrator {
         return repaired;
     }
 
-    private void failTaskQuietly(String taskId,
+    private void publishTaskFailure(GenerationJob job,
                                  RunState state,
                                  int evidenceCount,
                                  Map<String, Object> payload,
                                  String message) {
-        try {
-            Map<String, Object> failurePayload = new LinkedHashMap<>(payload);
-            failurePayload.putAll(basePayload(state, evidenceCount));
-            failurePayload.put("reason", message);
-            taskEventPublisher.updateProgress(
-                    taskId, TaskStatus.FAILED, Math.clamp(state.progress, 0, 100),
-                    abbreviate(message, 460), failurePayload
-            );
-        } catch (RuntimeException publishFailure) {
-            log.error("Block3 任务 {} 标记 FAILED 或推送失败", taskId, publishFailure);
-        }
+        Map<String, Object> failurePayload = new LinkedHashMap<>(payload);
+        failurePayload.putAll(basePayload(state, evidenceCount));
+        failurePayload.put("reason", message);
+        completionService.publishFailure(job.sessionId(), job.taskId(), Math.clamp(state.progress, 0, 100),
+                abbreviate(message, 460), failurePayload);
     }
 
     private Map<String, Object> basePayload(RunState state, int evidenceCount) {

@@ -23,6 +23,15 @@ class LessonCandidateValidatorTest {
     );
 
     @Test
+    void knowledgeAloneCannotSatisfyLessonStructure() {
+        var valid = candidate(List.of("chunk-1"));
+        var knowledgeOnly = new LessonCandidateDTO(valid.title(), valid.learningObjectives(),
+                valid.targetAudience(), valid.durationMinutes(), List.of(valid.blocks().get(1)));
+        assertThat(validator.policyErrors(knowledgeOnly, List.of(EVIDENCE), null))
+                .containsExactlyInAnyOrder("课时缺少 INTRO 导入块", "课时缺少 SUMMARY 总结块");
+    }
+
+    @Test
     void acceptsKnowledgeCitationsFromCurrentRetrieval() {
         assertThat(validator.citationErrors(candidate(List.of("chunk-1")), List.of(EVIDENCE))).isEmpty();
     }

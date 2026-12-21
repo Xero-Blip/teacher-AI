@@ -9,6 +9,7 @@ import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.stereotype.Component;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -58,12 +59,12 @@ public class LessonCandidateValidator {
         }
         return changed ? new LessonCandidateDTO(
                 candidate.title(), candidate.learningObjectives(), candidate.targetAudience(),
-                candidate.durationMinutes(), List.copyOf(normalized)
+                candidate.durationMinutes(), Collections.unmodifiableList(normalized)
         ) : candidate;
     }
 
     /**
-     * 区块 3 的完整硬校验：引用白名单 + blockType 非空 + needCodeDemo 结构要求。
+     * 区块 3 的完整硬校验：引用白名单、导入和总结、块类型与代码演示结构要求。
      */
     public List<String> policyErrors(LessonCandidateDTO candidate,
                                      List<EvidenceChunkDTO> evidence,
@@ -73,6 +74,8 @@ public class LessonCandidateValidator {
             return List.copyOf(errors);
         }
         List<LessonBlockDTO> blocks = candidate.blocks() == null ? List.of() : candidate.blocks();
+        boolean hasIntro = false;
+        boolean hasSummary = false;
         boolean hasCode = false;
         boolean hasExercise = false;
         for (int i = 0; i < blocks.size(); i++) {
@@ -85,10 +88,18 @@ public class LessonCandidateValidator {
                 errors.add("块 " + blockLabel(block, i) + " 的 blockType 为空");
                 continue;
             }
+            hasIntro |= block.blockType() == BlockType.INTRO;
+            hasSummary |= block.blockType() == BlockType.SUMMARY;
             hasCode |= block.blockType() == BlockType.CODE;
             hasExercise |= block.blockType() == BlockType.EXERCISE;
         }
 
+        if (!hasIntro) {
+            errors.add("课时缺少 INTRO 导入块");
+        }
+        if (!hasSummary) {
+            errors.add("课时缺少 SUMMARY 总结块");
+        }
         if (intent != null) {
             if (intent.needCodeDemo()) {
                 if (!hasCode) {

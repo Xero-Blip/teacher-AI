@@ -22,10 +22,7 @@ import com.teacherai.contract.common.ErrorCode;
 import com.teacherai.contract.common.IdGenerator;
 import com.teacherai.contract.common.ProjectOwnershipChecker;
 import com.teacherai.contract.task.TaskEventPublisher;
-import com.teacherai.contract.task.TaskStatus;
 import com.teacherai.contract.task.TaskType;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.PlatformTransactionManager;
@@ -33,7 +30,6 @@ import org.springframework.transaction.support.TransactionTemplate;
 import tools.jackson.databind.ObjectMapper;
 
 import java.time.Instant;
-import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -45,8 +41,6 @@ import java.util.concurrent.locks.ReentrantLock;
 @Service
 @ConditionalOnProperty(name = "teacherai.mock.block3-chat", havingValue = "false", matchIfMissing = false)
 public class ChatSessionService {
-
-    private static final Logger log = LoggerFactory.getLogger(ChatSessionService.class);
 
     private final ChatSessionRepository sessionRepository;
     private final ChatMessageRepository messageRepository;
@@ -190,7 +184,7 @@ public class ChatSessionService {
             if (pendingOutcome.recovered()) {
                 GenerationCompletionService.PendingCompletion recovered = pendingOutcome.pending();
                 return new GenerateLessonResponse(
-                        recovered.job().taskId(), recovered.job().snapshotId()
+                        recovered.taskId(), recovered.snapshotId()
                 );
             }
             if (pendingOutcome.stillPending()) {
@@ -202,7 +196,7 @@ public class ChatSessionService {
 
             // 独立事务先提交对账结果：即使本次确认随后因意图缺项失败回滚，也不会把已生成版本
             // 留成 GENERATING。
-            reconcileBeforeRead(sessionId);
+            reconcileSessionStatus(sessionId);
             String snapshotId = IdGenerator.prefixed("snap-", 16);
             StartPlan plan = transactionTemplate.execute(status -> {
                 // 数据库行锁是本实例锁之外的第二道幂等保护：多实例同时确认时只有一个事务能先提交。
@@ -244,12 +238,16 @@ public class ChatSessionService {
                 throw new IllegalStateException("生成启动事务未返回执行计划");
             }
 
+            var job = new LessonOrchestrator.GenerationJob(
+                    sessionId, plan.projectId(), plan.taskId(), plan.snapshotId(), plan.snapshot()
+            );
             try {
-                lessonOrchestrator.submitGeneration(new LessonOrchestrator.GenerationJob(
-                        sessionId, plan.projectId(), plan.taskId(), plan.snapshotId(), plan.snapshot()
-                ));
+                lessonOrchestrator.submitGeneration(job);
             } catch (RuntimeException submitFailure) {
-                compensateSubmitFailure(sessionId, plan, submitFailure);
+                completionService.rollbackSession(job);
+                completionService.publishFailure(sessionId, job.taskId(), 100,
+                        "编排任务提交失败，未开始执行: " + readableMessage(submitFailure),
+                        Map.of("reason", "TASK_REJECTED", "snapshotId", job.snapshotId()));
                 throw new BusinessException(
                         ErrorCode.INTERNAL_ERROR, "编排任务提交失败，请稍后重试", submitFailure
                 );
@@ -280,12 +278,16 @@ public class ChatSessionService {
     }
 
     /**
-     * 读取会话前只对“当前为 GENERATING”的记录做轻量检查；若最近快照已回填 resultVersionId，
+     * 读取会话前只对“当前为 GENERATING”的记录做轻量检查；若当前快照已回填 resultVersionId，
      * 则先收敛为 COMPLETED，避免刷新后仍显示生成中或误返回 40903。
      */
     private void reconcileBeforeRead(String sessionId) {
         // 在线补偿已提交但尚未完成快照回填/会话收尾的版本；失败时保留 pending，下一次读取/确认会再试。
         completionService.retryPending(sessionId);
+        reconcileSessionStatus(sessionId);
+    }
+
+    private void reconcileSessionStatus(String sessionId) {
         Boolean generating = transactionTemplate.execute(status ->
                 requireOwnedSession(sessionId).getStatus() == SessionStatus.GENERATING
         );
@@ -298,16 +300,14 @@ public class ChatSessionService {
     }
 
     /**
-     * 对账最近一次快照：若版本已回填而会话仍停在 GENERATING（收尾事务失败后的遗留），
+     * 对账当前快照：若版本已回填而会话仍停在 GENERATING（收尾事务失败后的遗留），
      * 则将会话推进到 COMPLETED。调用方必须已持有 chat_session 行锁。
      */
     private void reconcileCompletedGeneration(ChatSessionEntity session) {
         if (session.getStatus() != SessionStatus.GENERATING) {
             return;
         }
-        ChatIntentSnapshotEntity latest = snapshotRepository
-                .findFirstBySessionIdOrderByCreatedAtDescSnapshotIdDesc(session.getSessionId())
-                .orElse(null);
+        ChatIntentSnapshotEntity latest = snapshotRepository.findCurrent(session).orElse(null);
         if (latest == null || latest.getResultVersionId() == null || latest.getResultVersionId().isBlank()) {
             return;
         }
@@ -355,41 +355,6 @@ public class ChatSessionService {
 
     private String writeIntent(IntentSnapshotDTO intent) {
         return objectMapper.writeValueAsString(intent);
-    }
-
-    /**
-     * 任务投递失败（典型为有界队列已满）时恢复会话并终结已创建的任务，避免永久 GENERATING。
-     */
-    private void compensateSubmitFailure(String sessionId, StartPlan plan, RuntimeException cause) {
-        try {
-            transactionTemplate.executeWithoutResult(status -> {
-                ChatSessionEntity session = sessionRepository.findByIdForUpdate(sessionId).orElse(null);
-                if (session != null && session.getStatus() == SessionStatus.GENERATING) {
-                    boolean intentComplete = readIntent(session.getActiveIntentJson())
-                            .missingFields().isEmpty();
-                    session.setStatus(SessionStateMachine.afterGenerationFailed(
-                            session.getStatus(), intentComplete
-                    ));
-                    session.setActiveSnapshotId(null);
-                    session.setUpdatedAt(Instant.now());
-                    sessionRepository.save(session);
-                }
-            });
-        } catch (RuntimeException rollbackFailure) {
-            log.error("Block3 投递失败后回滚会话 {} 失败", sessionId, rollbackFailure);
-        }
-
-        try {
-            Map<String, Object> payload = new LinkedHashMap<>();
-            payload.put("reason", "TASK_REJECTED");
-            payload.put("snapshotId", plan.snapshotId());
-            taskEventPublisher.updateProgress(
-                    plan.taskId(), TaskStatus.FAILED, 100,
-                    "编排任务提交失败，未开始执行: " + readableMessage(cause), payload
-            );
-        } catch (RuntimeException publishFailure) {
-            log.error("Block3 投递失败后标记任务 {} FAILED 失败", plan.taskId(), publishFailure);
-        }
     }
 
     private String readableMessage(Throwable throwable) {
