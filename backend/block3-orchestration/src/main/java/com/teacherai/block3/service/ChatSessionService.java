@@ -51,6 +51,7 @@ public class ChatSessionService {
     private final HistoryCompressionService historyCompressionService;
     private final LessonOrchestrator lessonOrchestrator;
     private final GenerationCompletionService completionService;
+    private final GenerationOutbox outbox;
     private final SessionLockRegistry lockRegistry;
     private final ObjectMapper objectMapper;
     private final TransactionTemplate transactionTemplate;
@@ -64,6 +65,7 @@ public class ChatSessionService {
                               HistoryCompressionService historyCompressionService,
                               LessonOrchestrator lessonOrchestrator,
                               GenerationCompletionService completionService,
+                              GenerationOutbox outbox,
                               SessionLockRegistry lockRegistry,
                               ObjectMapper objectMapper,
                               PlatformTransactionManager transactionManager) {
@@ -76,6 +78,7 @@ public class ChatSessionService {
         this.historyCompressionService = historyCompressionService;
         this.lessonOrchestrator = lessonOrchestrator;
         this.completionService = completionService;
+        this.outbox = outbox;
         this.lockRegistry = lockRegistry;
         this.objectMapper = objectMapper;
         this.transactionTemplate = new TransactionTemplate(transactionManager);
@@ -182,7 +185,7 @@ public class ChatSessionService {
             // 本次请求不能再次调用 commitAndRenderHtml 生成重复版本。
             GenerationCompletionService.RetryOutcome pendingOutcome = completionService.retryPending(sessionId);
             if (pendingOutcome.recovered()) {
-                GenerationCompletionService.PendingCompletion recovered = pendingOutcome.pending();
+                GenerationOutbox.Notice recovered = pendingOutcome.pending();
                 return new GenerateLessonResponse(
                         recovered.taskId(), recovered.snapshotId()
                 );
@@ -311,6 +314,7 @@ public class ChatSessionService {
         if (latest == null || latest.getResultVersionId() == null || latest.getResultVersionId().isBlank()) {
             return;
         }
+        outbox.enqueueRecovered(latest, SessionStatus.COMPLETED.name());
         session.setStatus(SessionStateMachine.transition(session.getStatus(), SessionStatus.COMPLETED));
         session.setActiveSnapshotId(null);
         session.setUpdatedAt(Instant.now());

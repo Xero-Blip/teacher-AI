@@ -135,48 +135,36 @@ public class LessonOrchestrator {
             if (commit == null || commit.versionId() == null || commit.versionId().isBlank()) {
                 throw new IllegalStateException("课时版本提交服务未返回有效 versionId");
             }
+            Map<String, Object> successPayload = basePayload(state, evidence.size());
+            successPayload.put("versionId", commit.versionId());
+            successPayload.put("versionNo", commit.versionNo());
+            successPayload.put("previewUrl", commit.previewUrl());
+            successPayload.put("sessionFinalized", true);
+            if (!state.warnings.isEmpty()) {
+                successPayload.put("warnings", List.copyOf(state.warnings));
+            }
+            var notice = new GenerationOutbox.Notice(job.sessionId(), job.taskId(), job.snapshotId(),
+                    TaskStatus.SUCCEEDED, "课时 v" + commit.versionNo() + " 已生成完毕，可前往预览区查看", successPayload);
             try {
-                completionService.completeSession(job, commit.versionId());
+                completionService.completeSession(notice);
                 sessionCompleted = true;
             } catch (RuntimeException completionFailure) {
                 // 版本已由区块 4 提交，不能把会话退回 READY 触发重复生成；先重试收尾。
                 log.error("Block3 任务 {} 版本已提交但会话收尾失败，准备重试", job.taskId(), completionFailure);
                 try {
-                    completionService.completeSession(job, commit.versionId());
+                    completionService.completeSession(notice);
                     sessionCompleted = true;
                 } catch (RuntimeException retryFailure) {
                     log.error("Block3 任务 {} 会话收尾重试仍失败", job.taskId(), retryFailure);
                 }
             }
 
-            Map<String, Object> successPayload = basePayload(state, evidence.size());
-            successPayload.put("versionId", commit.versionId());
-            successPayload.put("versionNo", commit.versionNo());
-            successPayload.put("previewUrl", commit.previewUrl());
-            successPayload.put("sessionFinalized", sessionCompleted);
-            if (!state.warnings.isEmpty()) {
-                successPayload.put("warnings", List.copyOf(state.warnings));
-            }
-            state.progress = 100;
             if (!sessionCompleted) {
-                // 不能对外上报 SUCCEEDED 却把 DB 留在 GENERATING；把已提交版本交给在线补偿表。
-                // 读取消息/意图或再次确认生成会重试原版本收尾，无需再次调用 commitAndRenderHtml。
-                completionService.registerPending(job, commit, successPayload);
-                try {
-                    taskEventPublisher.updateProgress(
-                            job.taskId(), TaskStatus.RUNNING, 100,
-                            "课时版本已提交，会话收尾等待重试；刷新或再次确认生成时会自动补偿",
-                            successPayload
-                    );
-                } catch (RuntimeException pendingNoticeFailure) {
-                    log.error("Block3 任务 {} 登记在线收尾补偿成功，但推送等待提示失败",
-                            job.taskId(), pendingNoticeFailure);
-                }
+                // 登记后补偿线程即可发布 SUCCEEDED，此后不能再写 RUNNING 覆盖终态。
+                completionService.registerPending(notice);
                 return;
             }
-            String successMessage = "课时 v" + commit.versionNo() + " 已生成完毕，可前往预览区查看";
-            completionService.publishSuccess(job.sessionId(), job.taskId(), job.snapshotId(),
-                    commit.versionId(), successMessage, successPayload);
+            completionService.publishSuccess(job.taskId());
         } catch (InterruptedException interrupted) {
             Thread.currentThread().interrupt();
             if (!sessionCompleted) {

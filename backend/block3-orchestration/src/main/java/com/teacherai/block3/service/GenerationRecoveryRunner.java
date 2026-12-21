@@ -5,7 +5,6 @@ import com.teacherai.block3.entity.ChatSessionEntity;
 import com.teacherai.block3.repository.ChatIntentSnapshotRepository;
 import com.teacherai.block3.repository.ChatSessionRepository;
 import com.teacherai.block3.state.SessionStateMachine;
-import com.teacherai.contract.chat.IntentSnapshotDTO;
 import com.teacherai.contract.chat.SessionStatus;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -18,9 +17,9 @@ import org.springframework.transaction.support.TransactionTemplate;
 import tools.jackson.databind.ObjectMapper;
 
 import java.time.Instant;
-import java.util.LinkedHashMap;
+import java.util.Objects;
 import java.util.List;
-import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * 启动时修复上次进程异常退出遗留的 GENERATING 会话。
@@ -42,18 +41,21 @@ public class GenerationRecoveryRunner implements ApplicationRunner {
 
     private final ChatSessionRepository sessionRepository;
     private final ChatIntentSnapshotRepository snapshotRepository;
-    private final GenerationCompletionService completionService;
+    private final GenerationOutbox outbox;
     private final ObjectMapper objectMapper;
     private final TransactionTemplate transactionTemplate;
+    private final ConcurrentHashMap<String, Orphan> retries = new ConcurrentHashMap<>();
+
+    private record Orphan(String sessionId, String activeSnapshotId) {}
 
     public GenerationRecoveryRunner(ChatSessionRepository sessionRepository,
                                     ChatIntentSnapshotRepository snapshotRepository,
-                                    GenerationCompletionService completionService,
+                                    GenerationOutbox outbox,
                                     ObjectMapper objectMapper,
                                     PlatformTransactionManager transactionManager) {
         this.sessionRepository = sessionRepository;
         this.snapshotRepository = snapshotRepository;
-        this.completionService = completionService;
+        this.outbox = outbox;
         this.objectMapper = objectMapper;
         this.transactionTemplate = new TransactionTemplate(transactionManager);
     }
@@ -69,33 +71,44 @@ public class GenerationRecoveryRunner implements ApplicationRunner {
      * @return 本次修复的 GENERATING 会话数量
      */
     public int recoverOrphanedSessions() {
-        List<String> sessionIds = transactionTemplate.execute(status ->
+        List<Orphan> orphans = transactionTemplate.execute(status ->
                 sessionRepository.findByStatus(SessionStatus.GENERATING).stream()
-                        .map(ChatSessionEntity::getSessionId)
+                        .map(row -> new Orphan(row.getSessionId(), row.getActiveSnapshotId()))
                         .toList()
         );
-        if (sessionIds == null || sessionIds.isEmpty()) {
-            return 0;
-        }
-
         int recovered = 0;
-        for (String sessionId : sessionIds) {
-            if (recoverOne(sessionId)) {
+        for (Orphan orphan : orphans) {
+            if (recoverOne(orphan)) {
                 recovered++;
             }
         }
+        // 也要处理上次已完成但未通知的会话，即使本轮扫描没有 GENERATING。
+        outbox.replay();
         if (recovered > 0) {
             log.warn("Block3 启动恢复：已修复 {} 个遗留 GENERATING 会话", recovered);
         }
         return recovered;
     }
 
-    private boolean recoverOne(String sessionId) {
+    void retryFailed() {
+        retries.values().forEach(this::recoverOne);
+    }
+
+    void retryFailed(String sessionId) {
+        Orphan orphan = retries.get(sessionId);
+        if (orphan != null) {
+            recoverOne(orphan);
+        }
+    }
+
+    private boolean recoverOne(Orphan orphan) {
+        String sessionId = orphan.sessionId();
         try {
-            RecoveryPlan plan = transactionTemplate.execute(status -> {
+            Boolean recovered = transactionTemplate.execute(status -> {
                 ChatSessionEntity session = sessionRepository.findByIdForUpdate(sessionId).orElse(null);
-                if (session == null || session.getStatus() != SessionStatus.GENERATING) {
-                    return null;
+                if (session == null || session.getStatus() != SessionStatus.GENERATING
+                        || !Objects.equals(session.getActiveSnapshotId(), orphan.activeSnapshotId())) {
+                    return false;
                 }
                 ChatIntentSnapshotEntity latest = snapshotRepository.findCurrent(session).orElse(null);
                 boolean hasResult = latest != null
@@ -107,62 +120,25 @@ public class GenerationRecoveryRunner implements ApplicationRunner {
                     target = SessionStateMachine.transition(session.getStatus(), SessionStatus.COMPLETED);
                 } else {
                     target = SessionStateMachine.afterGenerationFailed(
-                            session.getStatus(), isIntentComplete(session.getActiveIntentJson())
+                            session.getStatus(), IntentRules.isIntentComplete(objectMapper, session.getActiveIntentJson())
                     );
                 }
                 session.setStatus(target);
                 session.setActiveSnapshotId(null);
                 session.setUpdatedAt(Instant.now());
                 sessionRepository.save(session);
-                return new RecoveryPlan(
-                        latest == null ? null : latest.getSnapshotId(),
-                        latest == null ? null : latest.getTaskId(),
-                        hasResult ? latest.getResultVersionId() : null,
-                        target
-                );
-            });
-            if (plan == null) {
-                return false;
-            }
-
-            // 阶段提交后再通知任务发布器：即使任务已是终态/不存在，也不影响会话已恢复。
-            if (plan.taskId() != null && !plan.taskId().isBlank()) {
-                Map<String, Object> payload = new LinkedHashMap<>();
-                payload.put("reason", "RECOVERED_AFTER_RESTART");
-                payload.put("snapshotId", plan.snapshotId());
-                payload.put("sessionStatus", plan.sessionStatus().name());
-                if (plan.versionId() != null) {
-                    payload.put("versionId", plan.versionId());
-                    payload.put("previewUrl", "/api/versions/" + plan.versionId() + "/preview");
-                    completionService.publishSuccess(sessionId, plan.taskId(), plan.snapshotId(),
-                            plan.versionId(), "服务重启，已恢复生成的课时，可前往预览区查看", payload);
-                } else {
-                    completionService.publishFailure(sessionId, plan.taskId(), 100,
-                            "服务重启，未完成的课时编排已恢复为可重试状态", payload);
+                if (latest != null) {
+                    outbox.enqueueRecovered(latest, target.name());
                 }
-            }
-            return true;
+                return true;
+            });
+            retries.remove(sessionId, orphan);
+            return Boolean.TRUE.equals(recovered);
         } catch (RuntimeException recoveryFailure) {
+            retries.put(sessionId, orphan);
             log.error("Block3 启动恢复会话 {} 失败", sessionId, recoveryFailure);
             return false;
         }
     }
 
-    private boolean isIntentComplete(String activeIntentJson) {
-        if (activeIntentJson == null || activeIntentJson.isBlank()) {
-            return false;
-        }
-        try {
-            IntentSnapshotDTO intent = objectMapper.readValue(activeIntentJson, IntentSnapshotDTO.class);
-            return IntentRules.withMissingFields(intent).missingFields().isEmpty();
-        } catch (RuntimeException malformedJson) {
-            return false;
-        }
-    }
-
-    private record RecoveryPlan(String snapshotId,
-                                String taskId,
-                                String versionId,
-                                SessionStatus sessionStatus) {
-    }
 }

@@ -5,6 +5,9 @@ import com.teacherai.block3.entity.ChatSessionEntity;
 import com.teacherai.block3.repository.ChatIntentSnapshotRepository;
 import com.teacherai.block3.repository.ChatMessageRepository;
 import com.teacherai.block3.repository.ChatSessionRepository;
+import com.teacherai.block3.repository.ChatTaskNoticeRepository;
+import com.teacherai.block3.service.GenerationOutbox;
+import com.teacherai.block3.service.GenerationOutbox.Notice;
 import com.teacherai.block3.service.GenerationCompletionService;
 import com.teacherai.block3.service.GenerationRecoveryRunner;
 import com.teacherai.block3.service.IntentRules;
@@ -119,8 +122,15 @@ class Block3IntegrationTest {
     @MockitoSpyBean
     private LessonOrchestrator orchestrator;
 
+    @Autowired
+    private GenerationOutbox outbox;
+
+    @Autowired
+    private ChatTaskNoticeRepository notices;
+
     @BeforeEach
     void resetState() {
+        notices.deleteAll();
         snapshotRepository.deleteAll();
         messageRepository.deleteAll();
         sessionRepository.deleteAll();
@@ -619,7 +629,9 @@ class Block3IntegrationTest {
             assertThat(sessionRepository.findById(sessionId).orElseThrow().getActiveSnapshotId())
                     .isEqualTo(snapshotB);
 
-            completionService.completeSession(oldJob, "ver-old-A");
+            completionService.completeSession(new Notice(sessionId, oldJob.taskId(), oldJob.snapshotId(),
+                    TaskStatus.SUCCEEDED, "完成", Map.of("versionId", "ver-old-A")));
+            completionService.publishSuccess(oldJob.taskId());
             ChatSessionEntity stillRunning = sessionRepository.findById(sessionId).orElseThrow();
             assertThat(stillRunning.getStatus()).isEqualTo(SessionStatus.GENERATING);
             assertThat(stillRunning.getActiveSnapshotId()).isEqualTo(snapshotB);
@@ -666,6 +678,7 @@ class Block3IntegrationTest {
         assertThat(lessonVersionService.commitCalls()).isEqualTo(1);
         assertThat(awaitTerminal(taskId).status()).isEqualTo(TaskStatus.SUCCEEDED);
         assertThat(payloadMap(awaitTerminal(taskId)).get("sessionFinalized")).isEqualTo(true);
+        assertThat(taskPublisher.runningProgress(taskId)).doesNotContain(100);
     }
 
     @Test
@@ -878,8 +891,10 @@ class Block3IntegrationTest {
                 .doCallRealMethod().when(taskPublisher)
                 .updateProgress(anyString(), eq(TaskStatus.SUCCEEDED), eq(100), anyString(), any());
         for (String task : List.of("new", "old")) {
-            completionService.publishSuccess("same-session", task, "snap-" + task, task, "完成",
-                    Map.of("versionId", task, "previewUrl", "/api/versions/" + task + "/preview"));
+            new TransactionTemplate(transactionManager).executeWithoutResult(status ->
+                    outbox.enqueue(new Notice("same-session", task, "snap-" + task, TaskStatus.SUCCEEDED, "完成",
+                            Map.of("versionId", task, "previewUrl", "/api/versions/" + task + "/preview"))));
+            completionService.publishSuccess(task);
         }
         completionService.retryOutstanding();
         completionService.retryOutstanding();
@@ -887,6 +902,105 @@ class Block3IntegrationTest {
             assertSuccess(task, task);
             assertThat(taskPublisher.events(task)).hasSize(1);
         }
+    }
+
+    private String createOrphan() throws Exception {
+        String id = createReadySession();
+        ChatSessionEntity session = sessionRepository.findById(id).orElseThrow();
+        session.setStatus(SessionStatus.GENERATING);
+        session.setActiveSnapshotId("audit-snapshot");
+        sessionRepository.save(session);
+        String task = taskPublisher.createTask(session.getProjectId(),
+                com.teacherai.contract.task.TaskType.GENERATE, "audit");
+        taskPublisher.updateProgress(task, TaskStatus.RUNNING, 75, "audit", Map.of());
+        snapshotRepository.save(new ChatIntentSnapshotEntity("audit-snapshot", id, session.getProjectId(),
+                session.getActiveIntentJson(), task, Instant.now()));
+        return id;
+    }
+
+    @Test
+    void startupTransactionRetriesAfterDatabaseRecovery() throws Exception {
+        String id = createOrphan();
+        doThrow(new IllegalStateException("temporary DB failure")).when(sessionRepository).findByIdForUpdate(id);
+        assertThat(generationRecoveryRunner.recoverOrphanedSessions()).isZero();
+        reset(sessionRepository);
+        completionService.retryOutstanding();
+        getMessages(id);
+        completionService.retryOutstanding();
+        String next = postGeneration(id, Map.of()).path("data").path("taskId").asString();
+        assertThat(awaitTerminal(next).status()).isEqualTo(TaskStatus.SUCCEEDED);
+        assertThat(lessonVersionService.commitCalls()).isOne();
+    }
+
+    @Test
+    void restartReplaysCommittedNoticeWithoutResubmittingVersion() throws Exception {
+        String id = createOrphan();
+        String task = snapshotRepository.findById("audit-snapshot").orElseThrow().getTaskId();
+        completionService.completeSession(new Notice(id, task, "audit-snapshot", TaskStatus.SUCCEEDED,
+                "已生成", Map.of("versionId", "ver-audit", "previewUrl", "/api/versions/ver-audit/preview",
+                        "versionNo", 7)));
+        assertThat(sessionRepository.findById(id).orElseThrow().getStatus()).isEqualTo(SessionStatus.COMPLETED);
+        assertThat(notices.existsById(task)).isTrue();
+        assertThat(taskPublisher.events(task).getLast().status()).isEqualTo(TaskStatus.RUNNING);
+
+        failSuccessOnce();
+        assertThat(generationRecoveryRunner.recoverOrphanedSessions()).isZero();
+        assertThat(notices.existsById(task)).isTrue();
+        generationRecoveryRunner.recoverOrphanedSessions();
+        completionService.retryOutstanding();
+        assertSuccess(task, "ver-audit");
+        assertThat(payloadMap(awaitTerminal(task))).containsEntry("versionNo", 7);
+        assertThat(taskPublisher.events(task)).filteredOn(e -> e.status() == TaskStatus.SUCCEEDED).hasSize(1);
+        assertThat(notices.existsById(task)).isFalse();
+        assertThat(lessonVersionService.commitCalls()).isZero();
+    }
+
+    @Test
+    void confirmAfterStartupRetryReturnsRecoveredVersion() throws Exception {
+        String id = createOrphan();
+        new TransactionTemplate(transactionManager).executeWithoutResult(status ->
+                snapshotRepository.attachResultVersion("audit-snapshot", "ver-audit"));
+        doThrow(new IllegalStateException("数据库暂不可用")).when(sessionRepository).findByIdForUpdate(id);
+        assertThat(generationRecoveryRunner.recoverOrphanedSessions()).isZero();
+        reset(sessionRepository);
+        var response = postGeneration(id, Map.of()).path("data");
+        assertThat(response.path("snapshotId").asString()).isEqualTo("audit-snapshot");
+        assertSuccess(response.path("taskId").asString(), "ver-audit");
+        assertThat(lessonVersionService.commitCalls()).isZero();
+    }
+
+    @Test
+    void replayWaitsForSessionCommitAndPreservesOriginalPayload() throws Exception {
+        String id = createOrphan();
+        String task = snapshotRepository.findById("audit-snapshot").orElseThrow().getTaskId();
+        var notice = new Notice(id, task, "audit-snapshot", TaskStatus.SUCCEEDED, "完成",
+                Map.of("versionId", "ver-audit", "versionNo", 8, "previewUrl", "/custom"));
+        doThrow(new IllegalStateException("收尾事务失败")).when(sessionRepository).findByIdForUpdate(id);
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> completionService.completeSession(notice))
+                .isInstanceOf(IllegalStateException.class);
+        reset(sessionRepository);
+        outbox.replay();
+        assertThat(taskPublisher.events(task).getLast().status()).isEqualTo(TaskStatus.RUNNING);
+        assertThat(generationRecoveryRunner.recoverOrphanedSessions()).isOne();
+        assertThat(payloadMap(awaitTerminal(task))).containsEntry("versionNo", 8).containsEntry("previewUrl", "/custom");
+        completionService.completeSession(notice);
+        outbox.replay();
+        assertThat(taskPublisher.events(task)).filteredOn(e -> e.status() == TaskStatus.SUCCEEDED).hasSize(1);
+    }
+
+    @Test
+    void delayedStartupRetrySkipsReplacementSnapshot() throws Exception {
+        String id = createOrphan();
+        doThrow(new IllegalStateException("数据库暂不可用")).when(sessionRepository).findByIdForUpdate(id);
+        assertThat(generationRecoveryRunner.recoverOrphanedSessions()).isZero();
+        reset(sessionRepository);
+        ChatSessionEntity session = sessionRepository.findById(id).orElseThrow();
+        session.setActiveSnapshotId("replacement");
+        sessionRepository.save(session);
+        completionService.retryOutstanding();
+        ChatSessionEntity result = sessionRepository.findById(id).orElseThrow();
+        assertThat(result.getStatus()).isEqualTo(SessionStatus.GENERATING);
+        assertThat(result.getActiveSnapshotId()).isEqualTo("replacement");
     }
 
     private void failSuccessOnce() {

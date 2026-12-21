@@ -3,10 +3,9 @@ package com.teacherai.block3.service;
 import com.teacherai.block3.entity.ChatSessionEntity;
 import com.teacherai.block3.repository.ChatIntentSnapshotRepository;
 import com.teacherai.block3.repository.ChatSessionRepository;
+import com.teacherai.block3.service.GenerationOutbox.Notice;
 import com.teacherai.block3.state.SessionStateMachine;
-import com.teacherai.contract.chat.IntentSnapshotDTO;
 import com.teacherai.contract.chat.SessionStatus;
-import com.teacherai.contract.lesson.VersionCommitResultDTO;
 import com.teacherai.contract.task.TaskEventPublisher;
 import com.teacherai.contract.task.TaskStatus;
 import org.slf4j.Logger;
@@ -19,8 +18,6 @@ import org.springframework.transaction.support.TransactionTemplate;
 import tools.jackson.databind.ObjectMapper;
 
 import java.time.Instant;
-import java.util.LinkedHashMap;
-import java.util.LinkedHashSet;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
@@ -50,19 +47,25 @@ public class GenerationCompletionService {
     private final ObjectMapper objectMapper;
     private final TransactionTemplate transactionTemplate;
     // 同一会话可能有多个迟到的通知，按 taskId 隔离，避免相互覆盖。
-    private final Map<String, PendingCompletion> pending = new LinkedHashMap<>();
+    private final GenerationOutbox outbox;
+    private final GenerationRecoveryRunner recovery;
+    private final ConcurrentHashMap<String, Notice> pending = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, LessonOrchestrator.GenerationJob> rollbacks = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, FailureNotice> failures = new ConcurrentHashMap<>();
 
     public GenerationCompletionService(ChatSessionRepository sessionRepository,
                                        ChatIntentSnapshotRepository snapshotRepository,
                                        SnapshotResultAttacher resultAttacher,
+                                       GenerationOutbox outbox,
+                                       GenerationRecoveryRunner recovery,
                                        TaskEventPublisher taskEventPublisher,
                                        ObjectMapper objectMapper,
                                        PlatformTransactionManager transactionManager) {
         this.sessionRepository = sessionRepository;
         this.snapshotRepository = snapshotRepository;
         this.resultAttacher = resultAttacher;
+        this.outbox = outbox;
+        this.recovery = recovery;
         this.taskEventPublisher = taskEventPublisher;
         this.objectMapper = objectMapper;
         this.transactionTemplate = new TransactionTemplate(transactionManager);
@@ -72,17 +75,16 @@ public class GenerationCompletionService {
      * 先把快照结果版本幂等回填，再对会话行加锁核对“当前是否仍是这个任务”。
      * 迟到的旧任务若发现会话已属于新的快照，只作为旧任务成功结束，不修改新任务的状态。
      */
-    public void completeSession(LessonOrchestrator.GenerationJob job, String versionId) {
-        completeSession(job.sessionId(), job.snapshotId(), versionId);
-    }
-
-    private void completeSession(String sessionId, String snapshotId, String versionId) {
-        Boolean attached = transactionTemplate.execute(status ->
-                resultAttacher.attachIfAbsent(snapshotId, versionId)
-        );
-        if (!Boolean.TRUE.equals(attached)) {
-            throw new IllegalStateException("意图快照不存在或已回填其他版本: " + snapshotId);
-        }
+    public void completeSession(Notice notice) {
+        String sessionId = notice.sessionId();
+        String snapshotId = notice.snapshotId();
+        String versionId = (String) notice.payload().get("versionId");
+        // 快照结果和待发通知原子写入。重试同一版本时不能重新创建已成功投递的通知。
+        transactionTemplate.executeWithoutResult(status -> {
+            if (resultAttacher.attachIfAbsent(snapshotId, versionId)) {
+                outbox.enqueue(notice);
+            }
+        });
 
         transactionTemplate.executeWithoutResult(status -> {
             ChatSessionEntity session = sessionRepository.findByIdForUpdate(sessionId)
@@ -110,14 +112,7 @@ public class GenerationCompletionService {
                         || !isCurrentGeneration(session, job.snapshotId())) {
                     return;
                 }
-                boolean intentComplete;
-                try {
-                    intentComplete = IntentRules.withMissingFields(objectMapper.readValue(
-                            session.getActiveIntentJson(), IntentSnapshotDTO.class
-                    )).missingFields().isEmpty();
-                } catch (RuntimeException malformedIntent) {
-                    intentComplete = false;
-                }
+                boolean intentComplete = IntentRules.isIntentComplete(objectMapper, session.getActiveIntentJson());
                 session.setStatus(SessionStateMachine.afterGenerationFailed(
                         session.getStatus(), intentComplete
                 ));
@@ -135,33 +130,12 @@ public class GenerationCompletionService {
     /**
      * 记录已经成功提交到区块 4、但仍缺少快照回填/会话收尾的版本。
      */
-    public synchronized void registerPending(LessonOrchestrator.GenerationJob job,
-                                             VersionCommitResultDTO commit,
-                                             Map<String, Object> successPayload) {
-        pending.put(job.taskId(), new PendingCompletion(job.sessionId(), job.taskId(), job.snapshotId(),
-                commit.versionId(), "课时 v" + commit.versionNo() + " 已生成完毕，可前往预览区查看",
-                new LinkedHashMap<>(successPayload), false));
+    public void registerPending(Notice notice) {
+        pending.put(notice.taskId(), notice);
     }
 
-    public synchronized void publishSuccess(String sessionId, String taskId, String snapshotId,
-                                            String versionId, String message, Map<String, Object> payload) {
-        PendingCompletion notice = new PendingCompletion(sessionId, taskId, snapshotId, versionId, message,
-                new LinkedHashMap<>(payload), true);
-        pending.put(taskId, notice);
-        notifySuccess(notice);
-    }
-
-    private boolean notifySuccess(PendingCompletion notice) {
-        try {
-            Map<String, Object> payload = new LinkedHashMap<>(notice.successPayload());
-            payload.put("sessionFinalized", true);
-            taskEventPublisher.updateProgress(notice.taskId(), TaskStatus.SUCCEEDED, 100, notice.message(), payload);
-            pending.remove(notice.taskId(), notice);
-            return true;
-        } catch (RuntimeException failure) {
-            log.warn("Block3 任务 {} 成功通知待重试", notice.taskId(), failure);
-            return false;
-        }
+    public void publishSuccess(String taskId) {
+        outbox.deliver(taskId);
     }
 
     public void publishFailure(String sessionId, String taskId, int progress, String message,
@@ -176,57 +150,62 @@ public class GenerationCompletionService {
         }
     }
 
-    public synchronized Optional<PendingCompletion> pendingFor(String sessionId) {
-        return pending.values().stream().filter(n -> sessionId.equals(n.sessionId())).findFirst();
+    public Optional<Notice> pendingFor(String sessionId) {
+        return pending.values().stream().filter(n -> sessionId.equals(n.sessionId())).findFirst()
+                .or(() -> outbox.forSession(sessionId).stream().findFirst());
     }
 
-    // 应用已启用 Spring 调度。无人刷新会话时也能继续补偿，读取和确认仍可立即触发。
     @Scheduled(initialDelay = 30000, fixedDelay = 30000)
     public void retryOutstanding() {
-        var sessions = new LinkedHashSet<String>();
-        synchronized (this) {
-            pending.values().forEach(n -> sessions.add(n.sessionId()));
-        }
-        rollbacks.values().forEach(job -> sessions.add(job.sessionId()));
-        failures.values().forEach(n -> sessions.add(n.sessionId()));
-        sessions.forEach(this::retryPending);
+        recovery.retryFailed();
+        rollbacks.values().forEach(this::rollbackSession);
+        failures.values().forEach(this::retryFailure);
+        pending.values().forEach(this::retryCompletion);
+        outbox.replay();
     }
 
-    /**
-     * 在线补偿单个会话的已提交版本。成功时发布迟到的 SUCCEEDED 事件并返回原任务信息，
-     * 供 startGeneration 直接把原 taskId/snapshotId 返回，而不是再次提交新版本。
-     */
-    public synchronized RetryOutcome retryPending(String sessionId) {
+    private void retryFailure(FailureNotice notice) {
+        publishFailure(notice.sessionId(), notice.taskId(), notice.progress(), notice.message(), notice.payload());
+    }
+
+    /** 先完成未落库的收尾，再补发已落库的终态。确认生成时返回原任务，避免重复提交。 */
+    public RetryOutcome retryPending(String sessionId) {
+        recovery.retryFailed(sessionId);
         rollbacks.values().stream().filter(job -> sessionId.equals(job.sessionId()))
                 .forEach(this::rollbackSession);
-        failures.values().stream().filter(n -> sessionId.equals(n.sessionId()))
-                .forEach(n -> publishFailure(sessionId, n.taskId(), n.progress(), n.message(), n.payload()));
-        PendingCompletion last = null;
+        failures.values().stream().filter(n -> sessionId.equals(n.sessionId())).forEach(this::retryFailure);
+        Notice last = null;
         boolean waiting = false;
-        for (var notice : pending.values().stream().filter(n -> sessionId.equals(n.sessionId())).toList()) {
-            if (!retryCompletion(notice)) {
-                waiting = true;
+        for (Notice notice : pending.values()) {
+            if (sessionId.equals(notice.sessionId())) {
+                waiting |= !retryCompletion(notice);
+                last = notice;
             }
-            last = notice;
+        }
+        for (Notice notice : outbox.forSession(sessionId)) {
+            boolean sent = outbox.deliver(notice.taskId());
+            if (notice.status() == TaskStatus.SUCCEEDED) {
+                waiting |= !sent;
+                last = notice;
+            }
         }
         return new RetryOutcome(last, last != null && !waiting, waiting);
     }
 
-    private boolean retryCompletion(PendingCompletion current) {
-        String sessionId = current.sessionId();
-        if (!current.finalized()) {
+    private boolean retryCompletion(Notice notice) {
+        synchronized (notice) {
+            if (pending.get(notice.taskId()) != notice) {
+                return true;
+            }
             try {
-                completeSession(sessionId, current.snapshotId(), current.versionId());
+                completeSession(notice);
+                pending.remove(notice.taskId(), notice);
+                return true;
             } catch (RuntimeException failure) {
-                log.warn("Block3 会话 {} 的版本 {} 待收尾", sessionId, current.versionId(), failure);
+                log.warn("Block3 会话 {} 的任务 {} 待收尾", notice.sessionId(), notice.taskId(), failure);
                 return false;
             }
-            PendingCompletion finalized = new PendingCompletion(sessionId, current.taskId(), current.snapshotId(),
-                    current.versionId(), current.message(), current.successPayload(), true);
-            pending.put(current.taskId(), finalized);
-            current = finalized;
         }
-        return notifySuccess(current);
     }
 
     private boolean isCurrentGeneration(ChatSessionEntity session, String snapshotId) {
@@ -243,10 +222,7 @@ public class GenerationCompletionService {
     private record FailureNotice(String sessionId, String taskId, int progress, String message,
                                  Map<String, Object> payload) {}
 
-    public record PendingCompletion(String sessionId, String taskId, String snapshotId, String versionId, String message,
-                                    Map<String, Object> successPayload, boolean finalized) {}
-
-    public record RetryOutcome(PendingCompletion pending,
+    public record RetryOutcome(Notice pending,
                                boolean recovered,
                                boolean stillPending) {
     }

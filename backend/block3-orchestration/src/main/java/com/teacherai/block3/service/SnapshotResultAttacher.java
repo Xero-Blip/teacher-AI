@@ -18,7 +18,7 @@ public class SnapshotResultAttacher {
     }
 
     /**
-     * @return true 表示本次成功回填，或快照已绑定同一个版本；false 表示快照不存在或绑定了其他版本
+     * @return true 表示首次回填，false 表示已绑定同一个版本；不存在或版本冲突时抛出异常
      */
     public boolean attachIfAbsent(String snapshotId, String versionId) {
         int changed = snapshotRepository.attachResultVersion(snapshotId, versionId);
@@ -26,6 +26,9 @@ public class SnapshotResultAttacher {
             return true;
         }
         var existing = snapshotRepository.findById(snapshotId).orElse(null);
-        return existing != null && versionId.equals(existing.getResultVersionId());
+        if (existing == null || !versionId.equals(existing.getResultVersionId())) {
+            throw new IllegalStateException("意图快照不存在或已回填其他版本: " + snapshotId);
+        }
+        return false;
     }
 }

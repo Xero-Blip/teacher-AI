@@ -3,6 +3,7 @@ package com.teacherai.block3.service;
 import com.teacherai.contract.chat.IntentSnapshotDTO;
 import com.teacherai.contract.common.BusinessException;
 import com.teacherai.contract.common.ErrorCode;
+import tools.jackson.databind.ObjectMapper;
 
 import java.util.ArrayList;
 import java.util.LinkedHashSet;
@@ -21,6 +22,18 @@ public final class IntentRules {
     public static final String KEY_POINTS = "keyPoints";
 
     private IntentRules() {
+    }
+
+    static boolean isIntentComplete(ObjectMapper objectMapper, String activeIntentJson) {
+        if (activeIntentJson == null || activeIntentJson.isBlank()) {
+            return false;
+        }
+        try {
+            IntentSnapshotDTO intent = objectMapper.readValue(activeIntentJson, IntentSnapshotDTO.class);
+            return withMissingFields(intent).missingFields().isEmpty();
+        } catch (RuntimeException malformedJson) {
+            return false;
+        }
     }
 
     public static IntentSnapshotDTO emptyIntent() {

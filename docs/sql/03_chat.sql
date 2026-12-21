@@ -43,3 +43,11 @@ CREATE TABLE IF NOT EXISTS chat_intent_snapshot (
     KEY idx_chat_snapshot_project (project_id, created_at),
     KEY idx_chat_snapshot_task (task_id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='生成触发时冻结的不可变教学意图快照表';
+
+CREATE TABLE IF NOT EXISTS chat_task_notice (
+    task_id     VARCHAR(36) NOT NULL COMMENT '待通知的生成任务 ID',
+    session_id  VARCHAR(36) NOT NULL COMMENT '所属会话 ID',
+    notice_json LONGTEXT    NOT NULL COMMENT '终态、消息和预览信息，发布成功后删除',
+    PRIMARY KEY (task_id),
+    KEY idx_chat_notice_session (session_id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='会话收尾事务内登记的待发任务通知';
